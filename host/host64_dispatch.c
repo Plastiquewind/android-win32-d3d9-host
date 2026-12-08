@@ -28,6 +28,8 @@ typedef struct {
     const void_import64_t *imports;
     void_shim64_fn *fns;                 /* per import: the shim, or NULL */
     uint64_t *fwd;                       /* per import without a shim: a lifted export it forwards to, or 0 */
+    recomp64_site_t *fwd_site;           /* per forwarded import: {its sentinel, the export's body}, for call-site
+                                          * caches; made once at bind time and never changed (NULL: not kept) */
     gate_t *gates;                       /* per import: calls and host lock times, kept with HOST64_GATES */
 } bind_t;
 static bind_t g_binds[MAX_BINDS];
@@ -61,9 +63,14 @@ enum { K_SLOW, K_BODY, K_SHIM, K_FWD };
 typedef struct {
     uint64_t va;
     void (*fn)(CPU *);
-    const bind_t *b;
+    union {
+        const bind_t *b;                 /* K_SHIM, K_FWD: the import's binding (with idx) */
+        const recomp64_site_t *body;     /* K_BODY: the body's entry in its module's dispatch table */
+    };
     uint32_t idx, kind;
 } cent_t;
+_Static_assert(sizeof(void_entry64_t) == sizeof(recomp64_site_t) &&
+               offsetof(void_entry64_t, fn) == offsetof(recomp64_site_t, fn), "dispatch table entries are site entries");
 typedef struct dthread {
     cent_t cache[BODY_CACHE];
     uint32_t gen;
@@ -72,6 +79,7 @@ typedef struct dthread {
     unsigned pending;                    /* imports not yet added to g_imports */
     uint64_t cur_import;                 /* the import being called: COM thunks tell their method by it. Here and
                                           * not in TLS: a TLS read in a dlopened library goes through a resolver. */
+    uint64_t calls;                      /* dispatch() and call-site misses on this thread (hits are not seen) */
 } dthread_t;
 
 static uint64_t g_imports;               /* imports called, all threads (added in batches) */
@@ -147,6 +155,7 @@ static uint64_t (*g_resolver)(const char *, const char *);
 void void_hle64_set_resolver(uint64_t (*fn)(const char *dll, const char *name)) { g_resolver = fn; }
 
 static void (*find_body(uint64_t target))(CPU *);
+static const void_entry64_t *find_entry(uint64_t target);
 
 int void_hle64_bind(const void_import64_t *imports, uint32_t count, uint64_t base, uint64_t stride) {
     if (g_nbinds >= MAX_BINDS || !stride) return -1;
@@ -154,7 +163,8 @@ int void_hle64_bind(const void_import64_t *imports, uint32_t count, uint64_t bas
     b->fns = (void_shim64_fn *)calloc(count ? count : 1, sizeof *b->fns);
     b->fwd = (uint64_t *)calloc(count ? count : 1, sizeof *b->fwd);
     b->gates = (gate_t *)calloc(count ? count : 1, sizeof *b->gates);
-    if (!b->fns || !b->fwd || !b->gates) return -1;
+    b->fwd_site = (recomp64_site_t *)calloc(count ? count : 1, sizeof *b->fwd_site);
+    if (!b->fns || !b->fwd || !b->gates || !b->fwd_site) return -1;
     int missing = 0;
     for (uint32_t i = 0; i < count; i++) {
         b->fns[i] = find_shim(imports[i].dll, imports[i].name);
@@ -170,6 +180,7 @@ int void_hle64_bind(const void_import64_t *imports, uint32_t count, uint64_t bas
             void_vm64_protect(page, 0x1000, VOID64_PROT_READ);
             b->fwd[i] = 0;
         }
+        if (b->fwd[i]) { b->fwd_site[i].va = base + (uint64_t)i * stride; b->fwd_site[i].fn = find_body(b->fwd[i]); }
     }
     b->base = base; b->stride = stride; b->count = count; b->imports = imports;
     __atomic_store_n(&g_nbinds, g_nbinds + 1, __ATOMIC_RELEASE);
@@ -225,6 +236,11 @@ static int hle_lookup(uint64_t target, const bind_t **bp, uint32_t *idx) {
 }
 
 static void (*find_body(uint64_t target))(CPU *) {
+    const void_entry64_t *e = find_entry(target);
+    return e ? e->fn : NULL;
+}
+
+static const void_entry64_t *find_entry(uint64_t target) {
     int nt = __atomic_load_n(&g_ntables, __ATOMIC_ACQUIRE);
     for (int k = 0; k < nt; k++) {
         const void_entry64_t *t = g_tables[k].t;
@@ -234,7 +250,7 @@ static void (*find_body(uint64_t target))(CPU *) {
             uint32_t m = lo + (hi - lo) / 2;
             if (t[m].va < target) lo = m + 1; else hi = m;
         }
-        if (lo < g_tables[k].n && t[lo].va == target) return t[lo].fn;
+        if (lo < g_tables[k].n && t[lo].va == target) return &t[lo];
     }
     return NULL;
 }
@@ -242,8 +258,9 @@ static void (*find_body(uint64_t target))(CPU *) {
 /* What `target` is, worked out once per thread and address. */
 static void classify(cent_t *e, uint64_t target) {
     e->va = target; e->fn = NULL; e->b = NULL; e->idx = 0; e->kind = K_SLOW;
-    void (*fn)(CPU *) = find_body(target);
-    if (fn) { e->fn = fn; e->kind = K_BODY; return; }
+    const void_entry64_t *body = find_entry(target);
+    void (*fn)(CPU *);
+    if (body) { e->fn = body->fn; e->body = (const recomp64_site_t *)body; e->kind = K_BODY; return; }
     const bind_t *b;
     uint32_t i;
     if (!hle_lookup(target, &b, &i)) return;
@@ -310,15 +327,53 @@ static void dispatch_slow(CPU *c, uint64_t target) {
     fatal("guest control reached 0x%llx, which is neither a lifted function nor an import%.0s%.0s", target, NULL, NULL);
 }
 
-void dispatch(CPU *c, uint64_t target) {
-    dthread_t *d = dt_of(c);
+static inline cent_t *lookup(dthread_t *d, uint64_t target) {
     d->hist[d->nhist++ % HIST] = target;
+    d->calls++;
     uint32_t gen = __atomic_load_n(&g_table_gen, __ATOMIC_ACQUIRE);
     if (__builtin_expect(d->gen != gen, 0)) { memset(d->cache, 0, sizeof d->cache); d->gen = gen; }
     /* Fibonacci hashing: function entries are 16-byte aligned and sentinels 8 apart, so low bits alone would leave
      * most slots unused. */
     cent_t *e = &d->cache[(size_t)((target * 0x9E3779B97F4A7C15ull) >> BODY_SHIFT)];
     if (__builtin_expect(e->va != target || !e->kind, 0)) classify(e, target);
+    return e;
+}
+
+static inline void run(CPU *c, dthread_t *d, cent_t *e, uint64_t target);
+
+/* The functions are in parentheses: a source built with RECOMP64_SITE_CACHE has dispatch() as a macro. */
+void (dispatch)(CPU *c, uint64_t target) {
+    dthread_t *d = dt_of(c);
+    run(c, d, lookup(d, target), target);
+}
+
+/* HOST64_SITE_CACHE=0 leaves every call site's word empty, so each indirect call takes the path above (and the call
+ * history of a fault report sees every call again). */
+static int site_cache_enabled(void) {
+    static int on = -1;
+    if (on < 0) { const char *v = getenv("HOST64_SITE_CACHE"); on = !(v && v[0] == '0'); }
+    return on;
+}
+
+/* A call site's word did not name `target`: run it, and remember a lifted body (or an import that forwards to one)
+ * for the site. Shims are not remembered: run_shim needs the import, the lock and the gate counts each time. */
+void recomp64_dispatch_miss(CPU *c, uint64_t target, const recomp64_site_t **site) {
+    dthread_t *d = dt_of(c);
+    cent_t *e = lookup(d, target);
+    if (site_cache_enabled()) {
+        const recomp64_site_t *s = e->kind == K_BODY ? e->body
+                                 : e->kind == K_FWD && e->b->fwd_site ? &e->b->fwd_site[e->idx] : NULL;
+        if (s && s->va == target && s->fn) __atomic_store_n(site, s, __ATOMIC_RELAXED);
+    }
+    run(c, d, e, target);
+}
+
+uint64_t void_dispatch64_main_calls(void) {
+    const dthread_t *d = __atomic_load_n(&g_main_dt, __ATOMIC_ACQUIRE);
+    return d ? d->calls : 0;
+}
+
+static inline void run(CPU *c, dthread_t *d, cent_t *e, uint64_t target) {
     switch (e->kind) {
     case K_BODY:
         e->fn(c);
@@ -338,7 +393,7 @@ void dispatch(CPU *c, uint64_t target) {
     }
 }
 
-void dispatch_jmp(CPU *c, uint64_t target) {
+void (dispatch_jmp)(CPU *c, uint64_t target) {
     /* A jump has no return address of its own: the callee returns to this function's caller. An import reached by
      * a jump (an IAT thunk) therefore pops the return address the original call pushed, which dispatch() does. */
     dispatch(c, target);

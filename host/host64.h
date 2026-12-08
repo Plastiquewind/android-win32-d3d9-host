@@ -225,7 +225,10 @@ uint64_t void_host64_now_ns(void);
 uint64_t void_host64_lock_wait_ns(void);         /* time all threads waited for the lock since the last call */
 extern int void_host64_gates;                    /* HOST64_GATES: per-shim calls and lock times */
 void void_dispatch64_gates_report(void (*log)(const char *line));
-uint64_t void_dispatch64_imports(void);          /* imports called so far, all threads (approximate while running) */
+uint64_t void_dispatch64_imports(void);          /* imports called so far, all threads (approximate while running);
+                                                  * imports a call site's cache runs directly are not counted */
+uint64_t void_dispatch64_main_calls(void);       /* calls that reached the dispatcher on the first guest thread:
+                                                  * dispatch() and call-site cache misses */
 void void_dispatch64_thread_end(CPU *c);         /* frees the thread's dispatch cache */
 struct void_hthread;
 void void_sched64_register(void);                /* CreateThread, Sleep, ...: after void_sched64_init */
