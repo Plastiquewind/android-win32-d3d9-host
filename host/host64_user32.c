@@ -532,6 +532,17 @@ void void_input64_mouse(int32_t x, int32_t y, uint32_t buttons) {
     for (int i = 0; i < 3; i++)
         if (changed >> i & 1) void_window64_post(hwnd, downs[i] + (buttons >> i & 1 ? 0u : 1u), mk, lp);
 }
+/* The pointer as a fraction of the surface (0..1 on each axis), for a platform that does not know the window's size:
+ * scaled to the main window's client area, which the swap chain stretches over the whole surface. */
+void void_input64_pointer(float nx, float ny, uint32_t buttons) {
+    wnd_t *w = u_by_hwnd(g_main_hwnd);
+    int32_t cw = w && w->w > 0 ? w->w : 0, ch = w && w->h > 0 ? w->h : 0;
+    if (!cw || !ch) return;
+    nx = nx < 0 ? 0 : nx > 1 ? 1 : nx;
+    ny = ny < 0 ? 0 : ny > 1 ? 1 : ny;
+    int32_t x = (int32_t)(nx * (float)cw), y = (int32_t)(ny * (float)ch);
+    void_input64_mouse(x < cw ? x : cw - 1, y < ch ? y : ch - 1, buttons);
+}
 static void u_GetKeyState(CPU *c) { uint32_t vk = (uint32_t)A0(c); c->rax = vk < 256 && g_keys[vk] ? 0x8000u : 0; }
 static void u_GetCursorPos(CPU *c) {
     if (!void_guest64_mapped(A0(c), 8)) { u_error(ERR_INVALID_PARAMETER); c->rax = 0; return; }

@@ -6,8 +6,8 @@
  * Where the files are: the game's data under PORT_PART_GAME (default PORT_GAME_STORAGE "/game"), the lifted modules'
  * rebased images under PORT_PART_IMAGES (default PORT_GAME_STORAGE "/images"), userdata from nativeStart. Input
  * reaches the guest through void_input64_key (nativeKey, Windows virtual-key codes) and void_input64_gamepad
- * (nativeGamepad, the state XInputGetState reports); the pointer (void_input64_mouse) has no JNI entry point until
- * the activity sends touches. */
+ * (nativeGamepad, the state XInputGetState reports) and the pointer through void_input64_pointer (nativePointer, a
+ * touch as the left mouse button, in fractions of the surface). */
 #define RECOMP_TLS _Thread_local
 #include <android/log.h>
 #include <android/native_window.h>
@@ -335,6 +335,12 @@ JNIEXPORT jint JNICALL PORT_JNI(GameActivity, nativeStatus)(JNIEnv *env, jclass 
 JNIEXPORT void JNICALL PORT_JNI(GameActivity, nativeKey)(JNIEnv *env, jclass type, jint vk, jboolean down) {
     (void)env; (void)type;
     if (game_started && vk > 0 && vk < 256) void_input64_key((uint32_t)vk, down != JNI_FALSE);
+}
+
+/* A touch as the mouse: x and y are fractions of the surface, buttons as void_input64_mouse takes them. */
+JNIEXPORT void JNICALL PORT_JNI(GameActivity, nativePointer)(JNIEnv *env, jclass type, jfloat x, jfloat y, jint buttons) {
+    (void)env; (void)type;
+    if (game_started) void_input64_pointer(x, y, (uint32_t)buttons & 7u);
 }
 
 JNIEXPORT jboolean JNICALL PORT_JNI(GameActivity, nativeGamepad)(JNIEnv *env, jclass type, jboolean present, jint buttons, jint lt, jint rt, jint lx, jint ly, jint rx, jint ry) {

@@ -175,6 +175,7 @@ int void_window64_post(uint64_t hwnd, uint32_t msg, uint64_t wp, uint64_t lp);  
 void void_input64_attach(void);                  /* a platform backend feeds input: GetMessage waits for it instead of stopping */
 void void_input64_key(uint32_t vk, int down);     /* a Windows virtual-key code */
 void void_input64_mouse(int32_t x, int32_t y, uint32_t buttons);   /* client pixels; buttons: bit 0 left, 1 right, 2 middle */
+void void_input64_pointer(float nx, float ny, uint32_t buttons);  /* fractions of the surface, scaled to the main window */
 void void_input64_gamepad(int present, uint32_t buttons, uint32_t lt, uint32_t rt, int32_t lx, int32_t ly, int32_t rx, int32_t ry);   /* XInput units, sticks up positive */
 
 /* Stand-ins for third-party DLLs the host does not run (crash reporting) (host64_thirdparty.c). */

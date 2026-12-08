@@ -583,7 +583,9 @@ static void event_lag_poll(d3d_obj *q, const uint64_t *a, uint64_t *r) {
     if ((uint32_t)*r != 1u || q->helper < 0) return;
     int prev = q->helper ^ 1;
     if (!g_event_helper_issued[prev]) return;
-    uint64_t ga[3] = { 0, 0, 1 };                                            /* D3DGETDATA_FLUSH */
+    /* No D3DGETDATA_FLUSH: DXVK marks a query polled with it as stalling and flushes at its next Issue, which split
+     * render passes; the game's own poll flushes already. */
+    uint64_t ga[3] = { 0, 0, 0 };
     if (void_dxvk64_native_call((unsigned)query_kind_of(), g_event_helper[prev], 7, ga) != 0) return;
     uint32_t *v = a[0] && (uint32_t)a[1] >= 4 ? (uint32_t *)void_guest64_mapped(a[0], 4) : NULL;
     if (v) *v = 1;                                                           /* BOOL TRUE */
@@ -657,6 +659,8 @@ static void com_thunk(CPU *c) {
         return;
     }
     if (frame_traced && kind == KIND_DEVICE && (slot == 81 || slot == 82)) fprintf(stderr, "[d3d9]   decl %d\n", g_cur_decl);
+    if (frame_traced && kind == KIND_DEVICE && slot == 82)                       /* DrawIndexedPrimitive: StartIndex, primCount */
+        fprintf(stderr, "[d3d9]   start %u prims %u\n", (unsigned)a[4], (unsigned)a[5]);
     if (frame_traced && kind == KIND_DEVICE && (slot == 37 || slot == 39)) {     /* SetRenderTarget(i, s), SetDepthStencilSurface(s) */
         d3d_obj *t = find_obj(slot == 37 ? a[1] : a[0]);
         uint64_t buf = t ? void_heap64_alloc(64, 1) : 0;
