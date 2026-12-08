@@ -455,6 +455,100 @@ static void knobs_vbdump(void *device, unsigned slot, const uint64_t *a) {
     void_heap64_free(scratch);
 }
 
+/* knob "vsdump" (with "force N M ..."): the vertex and pixel shaders bound for draws of the listed vertex formats are
+ * written once each, as Direct3D 9 bytecode, next to the knobs file (<vs|ps>-<format>-<n>.dxso), and each print their
+ * draw count while the word stays. For reading what a costly draw runs; DXVK_SHADER_DUMP_PATH gives the SPIR-V. */
+#define SHADER_DUMPS 128
+static struct { void *native; int decl, n; uint64_t draws; char vs; } g_shdump[SHADER_DUMPS];
+static int g_nshdump;
+static void shader_dump_one(void *device, unsigned get_slot, char vs, int decl) {
+    uint64_t scratch = void_heap64_alloc(16, 1);
+    uint64_t *m = scratch ? (uint64_t *)void_guest64_mapped(scratch, 16) : NULL;
+    if (!m) return;
+    m[0] = 0;
+    uint64_t ga[1] = { scratch };
+    unsigned kind = 0;
+    void *sn = void_dxvk64_native_call(KIND_DEVICE, device, get_slot, ga) == 0 ? obj_native(m[0], &kind) : NULL;
+    void_heap64_free(scratch);
+    if (!sn) return;
+    int i;
+    for (i = 0; i < g_nshdump; i++) if (g_shdump[i].native == sn && g_shdump[i].decl == decl) break;
+    if (i < g_nshdump) { g_shdump[i].draws++; void_dxvk64_native_release(sn); return; }
+    if (g_nshdump >= SHADER_DUMPS) { void_dxvk64_native_release(sn); return; }
+    int n = 0;
+    for (int k = 0; k < g_nshdump; k++) n += g_shdump[k].decl == decl && g_shdump[k].vs == vs;
+    g_shdump[g_nshdump++] = (typeof(g_shdump[0])){ sn, decl, n, 1, vs };
+    uint64_t sz = void_heap64_alloc(8, 1);                                   /* GetFunction(NULL, &size), then the code */
+    uint32_t *szp = sz ? (uint32_t *)void_guest64_mapped(sz, 4) : NULL;
+    uint64_t fa[2] = { 0, sz };
+    if (szp && void_dxvk64_native_call(kind, sn, 4, fa) == 0 && *szp) {
+        uint32_t len = *szp;
+        uint64_t code = void_heap64_alloc(len, 1);
+        const uint8_t *cp = code ? (const uint8_t *)void_guest64_mapped(code, len) : NULL;
+        uint64_t fb[2] = { code, sz };
+        if (cp && void_dxvk64_native_call(kind, sn, 4, fb) == 0) {
+            char path[1200];
+            const char *knobs = getenv("HOST64_D3D_KNOBS"), *slash = knobs ? strrchr(knobs, '/') : NULL;
+            snprintf(path, sizeof path, "%.*s/%s-%d-%d.dxso", slash ? (int)(slash - knobs) : 1, slash ? knobs : ".",
+                     vs ? "vs" : "ps", decl, n);
+            FILE *f = fopen(path, "wb");
+            if (f) { fwrite(cp, 1, len, f); fclose(f); }
+            fprintf(stderr, "[d3d9] vsdump decl %d %s %d: %u bytes to %s\n", decl, vs ? "vs" : "ps", n, len, f ? path : "(failed)");
+        }
+        if (code) void_heap64_free(code);
+    }
+    if (sz) void_heap64_free(sz);
+    void_dxvk64_native_release(sn);
+}
+static void knobs_vsdump(void *device) {
+    shader_dump_one(device, 93, 1, g_cur_decl);                              /* GetVertexShader */
+    shader_dump_one(device, 108, 0, g_cur_decl);                             /* GetPixelShader */
+}
+static void shader_dump_report(double secs) {
+    for (int i = 0; i < g_nshdump; i++) {
+        if (g_shdump[i].draws)
+            fprintf(stderr, "[d3d9] vsdump decl %d %s %d: %.0f draws/s\n", g_shdump[i].decl, g_shdump[i].vs ? "vs" : "ps",
+                    g_shdump[i].n, g_shdump[i].draws / secs);
+        g_shdump[i].draws = 0;
+    }
+}
+
+/* knob "pixscissor" (with "force N M ..."): those draws run with a 1x1 scissor rectangle, and the game's scissor state
+ * comes back after each one. Their vertices are still fetched, shaded and clipped while almost no pixel is: what the
+ * frame gains is what their pixels cost. */
+static void *g_scissor_device;
+static int32_t g_scissor_rect[4];
+static uint32_t g_scissor_on;
+static void knobs_pixscissor(void *device) {
+    uint64_t scratch = void_heap64_alloc(32, 1);
+    int32_t *m = scratch ? (int32_t *)void_guest64_mapped(scratch, 32) : NULL;
+    if (!m) return;
+    uint64_t ga[1] = { scratch };                                            /* GetScissorRect */
+    uint64_t sa[2] = { 174, scratch + 16 };                                  /* GetRenderState(SCISSORTESTENABLE) */
+    if (void_dxvk64_native_call(KIND_DEVICE, device, 76, ga) == 0 && void_dxvk64_native_call(KIND_DEVICE, device, 58, sa) == 0) {
+        memcpy(g_scissor_rect, m, 16); memcpy(&g_scissor_on, m + 4, 4);
+        m[0] = 0; m[1] = 0; m[2] = 1; m[3] = 1;
+        void_dxvk64_native_call(KIND_DEVICE, device, 75, ga);                 /* SetScissorRect */
+        uint64_t on[2] = { 174, 1 };
+        void_dxvk64_native_call(KIND_DEVICE, device, 57, on);
+        g_scissor_device = device;
+    }
+    void_heap64_free(scratch);
+}
+static void knobs_pixscissor_restore(void) {
+    uint64_t scratch = void_heap64_alloc(16, 1);
+    int32_t *m = scratch ? (int32_t *)void_guest64_mapped(scratch, 16) : NULL;
+    if (m) {
+        memcpy(m, g_scissor_rect, 16);
+        uint64_t ga[1] = { scratch };
+        void_dxvk64_native_call(KIND_DEVICE, g_scissor_device, 75, ga);
+        void_heap64_free(scratch);
+    }
+    uint64_t on[2] = { 174, g_scissor_on };
+    void_dxvk64_native_call(KIND_DEVICE, g_scissor_device, 57, on);
+    g_scissor_device = NULL;
+}
+
 /* knob "force N M ..." with any of noz, noalphatest, noblend, nocull, nostencil, noscissor, colorwrite: those render
  * states are set off (colour writes on) right before each draw of the listed vertex formats, and left so. */
 static void knobs_force(void *device, unsigned slot, const uint64_t *args) {
@@ -466,6 +560,8 @@ static void knobs_force(void *device, unsigned slot, const uint64_t *args) {
     for (size_t i = 0; i < sizeof k / sizeof *k; i++)
         if (knob(k[i].word)) { uint64_t av[2] = { k[i].state, k[i].value }; void_dxvk64_native_call(KIND_DEVICE, device, 57, av); }
     if (knob("magenta")) knobs_magenta(device);
+    if (knob("vsdump")) knobs_vsdump(device);
+    if (knob("pixscissor")) knobs_pixscissor(device);
     if (knob("vbdump")) knobs_vbdump(device, slot, args);
     else memset(g_vbdumped, 0, sizeof g_vbdumped);
 }
@@ -483,6 +579,7 @@ static void knobs_tick(void) {
                 "%.0f non-zero, %.0f pending, %.0f forced visible\n", g_kst.draws / secs, g_kst.freq / secs, g_kst.issues / secs,
                 g_kst.zero / secs, g_kst.nonzero / secs, g_kst.pending / secs, g_kst.forced / secs);
     if (knob("decls")) { fprintf(stderr, "[d3d9] --- vertex formats ---\n"); decls_report(secs); }
+    if (knob("vsdump")) shader_dump_report(secs);
     memset(&g_kst, 0, sizeof g_kst);
     g_knob_words[0] = 0;
     FILE *f = fopen(getenv("HOST64_D3D_KNOBS"), "r");
@@ -510,6 +607,7 @@ static void knobs_after(unsigned kind, unsigned slot, const uint64_t *a, uint64_
                 void_dxvk64_native_call(KIND_DEVICE, g_magenta_device, 107, av);
                 g_magenta_device = NULL;
             }
+            if (g_scissor_device) knobs_pixscissor_restore();       /* the game's scissor state again */
         } else if (slot == 94 && a[0] < 4) {                        /* SetVertexShaderConstantF: keep c0-c3 */
             const float *f = (const float *)void_guest64_mapped(a[1], 16 * (size_t)a[2]);
             for (uint64_t i = 0; f && i < a[2] && a[0] + i < 4; i++) memcpy(g_vs_c0 + 4 * (a[0] + i), f + 4 * i, 16);
