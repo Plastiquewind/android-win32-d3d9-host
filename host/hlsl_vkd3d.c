@@ -112,3 +112,36 @@ int void_hlsl_compile(const char *source, size_t size, const char *entry, const 
     if (log) { *messages = strdup(log); vkd3d_shader_free_messages(log); }
     return 0;
 }
+
+/* D3DXPreprocessShader: the text after the preprocessor (macros, #include, #if), as vkd3d-shader's preprocessor makes
+ * it. Returns 1 with *text (malloc, NUL-terminated, *text_size counting the NUL as D3DX does) or 0 with *messages. */
+int void_hlsl_preprocess(const char *source, size_t size,
+    const char *const *macro_names, const char *const *macro_values, unsigned macro_count,
+    const char *const *include_names, const unsigned char *const *include_data, const uint32_t *include_sizes,
+    unsigned include_count, char **text, size_t *text_size, char **messages)
+{
+    *text = NULL; *text_size = 0; *messages = NULL;
+    struct vkd3d_shader_macro *macros = macro_count ? calloc(macro_count, sizeof *macros) : NULL;
+    if (macro_count && !macros) return 0;
+    for (unsigned i = 0; i < macro_count; ++i) { macros[i].name = macro_names[i]; macros[i].value = macro_values[i]; }
+    hlsl_includes includes = { include_names, include_data, include_sizes, include_count };
+    struct vkd3d_shader_preprocess_info preprocess = { VKD3D_SHADER_STRUCTURE_TYPE_PREPROCESS_INFO, NULL, macros, macro_count,
+        hlsl_open_include, hlsl_close_include, &includes };
+    struct vkd3d_shader_compile_info info = { VKD3D_SHADER_STRUCTURE_TYPE_COMPILE_INFO, &preprocess,
+        { source, size }, VKD3D_SHADER_SOURCE_HLSL, VKD3D_SHADER_TARGET_NONE, NULL, 0, VKD3D_SHADER_LOG_INFO,
+        "D3DXPreprocessShader" };
+    struct vkd3d_shader_code output = { NULL, 0 };
+    char *log = NULL;
+    int result = vkd3d_shader_preprocess(&info, &output, &log);
+    free(macros);
+    if (result >= 0 && output.code) {
+        *text = malloc(output.size + 1);
+        if (*text) { memcpy(*text, output.code, output.size); (*text)[output.size] = 0; *text_size = output.size + 1; }
+        vkd3d_shader_free_shader_code(&output);
+        if (log) vkd3d_shader_free_messages(log);
+        return *text != NULL;
+    }
+    vkd3d_shader_free_shader_code(&output);
+    if (log) { *messages = strdup(log); vkd3d_shader_free_messages(log); }
+    return 0;
+}
