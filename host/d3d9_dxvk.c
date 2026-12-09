@@ -137,15 +137,22 @@ static uint32_t dxvk_guest_call(uint32_t guest,unsigned kind,unsigned slot,const
 /* IDirect3D9 GetAdapterModeCount 6 / EnumAdapterModes 7: DXVK lists one mode, the Android display, and a game
  * may snap its fullscreen resolution to the listed modes. List the 16:9 sizes up to the display as well, so
  * the game's own resolution setting applies; the surface scales the
- * frame to the screen. The display itself comes last, as the largest. */
+ * frame to the screen. On a wider display each of those heights is also listed in the display's own shape (width
+ * rounded up to a multiple of 8, like the render size), so a frame that fills the screen is a listed mode too. The display
+ * itself comes last, as the largest. At most 13 modes. */
+#define DXVK_MODE_MAX 13u
 static unsigned dxvk_modes(uint32_t *w,uint32_t *h)
 {
     static const uint32_t sizes[][2]={{854,480},{960,540},{1024,576},{1280,720},{1366,768},{1600,900}};
     const char *dw=getenv("VOID_RENDER_WIDTH"),*dh=getenv("VOID_RENDER_HEIGHT");
     uint32_t width=dw?(uint32_t)atoi(dw):0,height=dh?(uint32_t)atoi(dh):0;
     unsigned n=0;
-    for(unsigned i=0;i<sizeof sizes/sizeof*sizes;++i)
-        if(sizes[i][0]<width&&sizes[i][1]<height){if(w){w[n]=sizes[i][0];h[n]=sizes[i][1];}++n;}
+    for(unsigned i=0;i<sizeof sizes/sizeof*sizes;++i){
+        if(!(sizes[i][0]<width&&sizes[i][1]<height))continue;
+        if(w){w[n]=sizes[i][0];h[n]=sizes[i][1];}++n;
+        uint32_t shaped=(uint32_t)((((uint64_t)sizes[i][1]*width+height/2)/height+7)/8*8);
+        if(shaped>sizes[i][0]+8u&&shaped<width){   /* a 16:9 display only rounds: list nothing new */if(w){w[n]=shaped;h[n]=sizes[i][1];}++n;}
+    }
     if(width&&height){if(w){w[n]=width;h[n]=height;}++n;}
     return n;
 }
@@ -154,7 +161,7 @@ static uint32_t dxvk_guest_call_locked(uint32_t guest,unsigned kind,unsigned slo
     if(kind==1u&&(slot==6u||slot==7u)){
         dxvk_object *d3d=void_com_host(guest);
         uint32_t native_count=void_dxvk_native_call(1u,d3d->native,6u,args);
-        uint32_t w[8],h[8];unsigned n=dxvk_modes(w,h);
+        uint32_t w[DXVK_MODE_MAX],h[DXVK_MODE_MAX];unsigned n=dxvk_modes(w,h);
         if(!native_count||!n)return slot==6u?native_count:void_dxvk_native_call(1u,d3d->native,7u,args);
         if(slot==6u)return n;
         if(args[2]>=n||!args[3]||!void_vm_writable(args[3],16))return 0x8876086Cu;   /* D3DERR_INVALIDCALL */
