@@ -9,7 +9,9 @@
 #include "com.h"
 #include <errno.h>
 #include <math.h>
+#include <sys/resource.h>
 #include <time.h>
+#include <unistd.h>
 
 #define DS_OK 0u
 #define DSERR_INVALIDPARAM 0x80070057u
@@ -75,6 +77,15 @@ static int dstrace;
 
 /* Audio backend hook (null by default): receives interleaved stereo int16. */
 __attribute__((weak)) void void_audio_output(const int16_t *frames, uint32_t count) { (void)frames; (void)count; }
+/* Frames the output device holds but has not played yet, or -1 without one. */
+__attribute__((weak)) int32_t void_audio_output_queued(void) { return -1; }
+
+/* The device plays on its own clock, which drifts from CLOCK_MONOTONIC. The
+ * mixer keeps this much queued in the device and mixes an extra chunk at once
+ * when the device has drained below it, so the play cursors follow the device
+ * instead of the wall clock and the output never runs dry by slow drift. */
+#define MIX_QUEUE_TARGET (2 * MIX_CHUNK)
+#define MIX_CATCH_UP_MAX 4
 
 static void signal_event(uint32_t handle)
 {
@@ -187,18 +198,29 @@ static void *mixer_main(void *arg)
     int16_t out[2 * MIX_CHUNK];
     struct timespec next;
     uint32_t ticks = 0;
+    int catch_up = 0;
+    /* Audio priority (Android's THREAD_PRIORITY_AUDIO): a mixer that wakes
+     * late behind busy game threads drains the device queue. */
+    setpriority(PRIO_PROCESS, (id_t)gettid(), -16);
     clock_gettime(CLOCK_MONOTONIC, &next);
     while (mixer_running) {
-        next.tv_nsec += 10000000L;
-        if (next.tv_nsec >= 1000000000L) { next.tv_nsec -= 1000000000L; next.tv_sec++; }
-        while (clock_nanosleep(CLOCK_MONOTONIC, TIMER_ABSTIME, &next, NULL) == EINTR) {}
-        struct timespec now;
-        clock_gettime(CLOCK_MONOTONIC, &now);
-        /* Consume PCM at its normal rate after a late wake, without replaying
-         * the missed deadlines as a burst that can overtake a stream refill. */
-        int64_t late = ((int64_t)now.tv_sec - (int64_t)next.tv_sec) * 1000000000LL + now.tv_nsec - next.tv_nsec;
-        if (late >= 10000000LL)
-            next = now;
+        if (catch_up) {
+            /* The device drained below its target: mix the next chunk now
+             * and restart the 10 ms schedule from here. */
+            clock_gettime(CLOCK_MONOTONIC, &next);
+        } else {
+            next.tv_nsec += 10000000L;
+            if (next.tv_nsec >= 1000000000L) { next.tv_nsec -= 1000000000L; next.tv_sec++; }
+            while (clock_nanosleep(CLOCK_MONOTONIC, TIMER_ABSTIME, &next, NULL) == EINTR) {}
+            struct timespec now;
+            clock_gettime(CLOCK_MONOTONIC, &now);
+            /* Consume PCM at its normal rate after a late wake, without replaying
+             * the missed deadlines as a burst that can overtake a stream refill;
+             * the device queue check below makes up what the device needs. */
+            int64_t late = ((int64_t)now.tv_sec - (int64_t)next.tv_sec) * 1000000000LL + now.tv_nsec - next.tv_nsec;
+            if (late >= 10000000LL)
+                next = now;
+        }
         pthread_mutex_lock(&mix_lock);
         mix_chunk(mix, MIX_CHUNK);
         if (dstrace && ++ticks % 500 == 0)
@@ -213,6 +235,8 @@ static void *mixer_main(void *arg)
             out[i] = (int16_t)(v > 32767.0f ? 32767 : v < -32768.0f ? -32768 : (int)v);
         }
         void_audio_output(out, MIX_CHUNK);
+        int32_t queued = void_audio_output_queued();
+        catch_up = queued >= 0 && queued < MIX_QUEUE_TARGET && catch_up < MIX_CATCH_UP_MAX ? catch_up + 1 : 0;
     }
     return NULL;
 }

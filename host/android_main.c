@@ -631,6 +631,18 @@ static uint32_t audio_write_frames(const int16_t *frames, uint32_t count)
     return written;
 }
 
+int32_t void_audio_output_queued(void)
+{
+    pthread_mutex_lock(&audio_lock);
+    int64_t queued = -1;
+    if (stream && !(void_audio_pause_state() & 1u)) {
+        queued = AAudioStream_getFramesWritten(stream) - AAudioStream_getFramesRead(stream);
+        if (queued < 0) queued = 0;
+    }
+    pthread_mutex_unlock(&audio_lock);
+    return (int32_t)queued;
+}
+
 void void_audio_output(const int16_t *frames, uint32_t count)
 {
     pthread_mutex_lock(&audio_lock);
@@ -654,6 +666,15 @@ void void_audio_output(const int16_t *frames, uint32_t count)
             aaudio_result_t result = AAudioStreamBuilder_openStream(b, &stream);
             if (result == AAUDIO_OK) {
                 stream_pause_state = pause;
+                /* Room for the mixer's queue target (two chunks) plus the chunk
+                 * being written, so a write blocks only when the device is ahead. */
+                int32_t capacity = AAudioStream_getBufferCapacityInFrames(stream);
+                int32_t wanted = 3 * 480;
+                if (capacity > 0 && wanted > capacity) wanted = capacity;
+                int32_t size = AAudioStream_setBufferSizeInFrames(stream, wanted);
+                void_log("[audio] stream open: %s, burst %d, buffer %d of %d frames",
+                         AAudioStream_getPerformanceMode(stream) == AAUDIO_PERFORMANCE_MODE_LOW_LATENCY ? "low latency" : "normal",
+                         (int)AAudioStream_getFramesPerBurst(stream), (int)size, (int)capacity);
                 /* MMAP can erase pre-start PCM: prime silence, then send the whole chunk. */
                 static const int16_t silence[2 * 480] = {0};
                 result = AAudioStream_write(stream, silence, (int32_t)(count < 480 ? count : 480), 0);
