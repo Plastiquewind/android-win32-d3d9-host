@@ -701,7 +701,10 @@ void void_audio_output(const int16_t *frames, uint32_t count)
         audio_close_stream();
     }
     /* Level of what reached the device, every 10 s of audio: silence or
-     * underruns show up in the log rather than only by ear. */
+     * underruns show up in the log rather than only by ear. Peak and rms cover
+     * the last 10 s; the counters after them are totals (xruns since the
+     * stream opened, the rest since the process started), so a single event
+     * repeats on every line rather than recurring. */
     static uint32_t level_frames;
     static double level_sum;
     static int level_peak;
@@ -712,7 +715,7 @@ void void_audio_output(const int16_t *frames, uint32_t count)
     }
     level_frames += written;
     if (level_frames >= 48000u * 10u) {
-        void_log("[audio] last 10 s: peak %d, rms %.0f, underruns %d, short writes %llu, dropped frames %llu, errors %llu", level_peak,
+        void_log("[audio] last 10 s: peak %d, rms %.0f; totals: stream underruns %d, short writes %llu, dropped frames %llu, errors %llu", level_peak,
                  sqrt(level_sum / (2.0 * level_frames)), stream ? (int)AAudioStream_getXRunCount(stream) : -1,
                  (unsigned long long)audio_short_writes, (unsigned long long)audio_dropped_frames,
                  (unsigned long long)audio_errors);
