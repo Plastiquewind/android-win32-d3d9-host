@@ -31,6 +31,7 @@ typedef struct {
     recomp64_site_t *fwd_site;           /* per forwarded import: {its sentinel, the export's body}, for call-site
                                           * caches; made once at bind time and never changed (NULL: not kept) */
     gate_t *gates;                       /* per import: calls and host lock times, kept with HOST64_GATES */
+    uint32_t *tramp;                     /* per shim import: 1 + its trampoline for call-site caches, 0 none yet */
 } bind_t;
 static bind_t g_binds[MAX_BINDS];
 static int g_nbinds;                     /* published with a release store after the entry is complete */
@@ -164,7 +165,8 @@ int void_hle64_bind(const void_import64_t *imports, uint32_t count, uint64_t bas
     b->fwd = (uint64_t *)calloc(count ? count : 1, sizeof *b->fwd);
     b->gates = (gate_t *)calloc(count ? count : 1, sizeof *b->gates);
     b->fwd_site = (recomp64_site_t *)calloc(count ? count : 1, sizeof *b->fwd_site);
-    if (!b->fns || !b->fwd || !b->gates || !b->fwd_site) return -1;
+    b->tramp = (uint32_t *)calloc(count ? count : 1, sizeof *b->tramp);
+    if (!b->fns || !b->fwd || !b->gates || !b->fwd_site || !b->tramp) return -1;
     int missing = 0;
     for (uint32_t i = 0; i < count; i++) {
         b->fns[i] = find_shim(imports[i].dll, imports[i].name);
@@ -205,7 +207,8 @@ uint64_t void_hle64_dynamic(const char *dll, const char *name) {
         g_binds[k].fns = (void_shim64_fn *)calloc(DYN_COUNT, sizeof(void_shim64_fn));
         g_binds[k].fwd = (uint64_t *)calloc(DYN_COUNT, sizeof(uint64_t));
         g_binds[k].gates = (gate_t *)calloc(DYN_COUNT, sizeof(gate_t));
-        if (!g_binds[k].fns || !g_binds[k].fwd || !g_binds[k].gates) return 0;
+        g_binds[k].tramp = (uint32_t *)calloc(DYN_COUNT, sizeof(uint32_t));
+        if (!g_binds[k].fns || !g_binds[k].fwd || !g_binds[k].gates || !g_binds[k].tramp) return 0;
         __atomic_store_n(&g_nbinds, k + 1, __ATOMIC_RELEASE);
     }
     for (uint32_t i = 0; i < g_ndyn; i++)
@@ -355,15 +358,68 @@ static int site_cache_enabled(void) {
     return on;
 }
 
-/* A call site's word did not name `target`: run it, and remember a lifted body (or an import that forwards to one)
- * for the site. Shims are not remembered: run_shim needs the import, the lock and the gate counts each time. */
+/* Shims through call-site caches. A site word names a {va, fn} whose fn takes only the CPU, and run_shim needs the
+ * import, so a shim gets one of a fixed pool of trampolines, each of which knows its own number: the first time a site
+ * calls the shim, a trampoline is bound to it for good (its cache entry copied: immutable from then on), and every
+ * site that calls the same import shares it. A game calls far fewer distinct shims than the pool holds on its hot
+ * paths; when the pool runs out, later shims are not cached and go through the lookup as before. A hit skips the
+ * lookup and the call history (as a lifted body's hit does), not the lock, the trace or the gate counts. */
+#define TRAMPS 1000
+typedef struct { recomp64_site_t site; cent_t e; } tramp_t;
+static tramp_t g_tramp[TRAMPS];
+static uint32_t g_ntramp;
+static void tramp_run(CPU *c, unsigned n) {
+    dthread_t *d = dt_of(c);
+    const tramp_t *t = &g_tramp[n];
+    count_import(d);
+    run_shim(c, d, &t->e, t->site.va);
+}
+/* tramp_NNN for NNN 000-999 (1NNN - 1000: the leading zeros would make an octal literal) */
+#define TRAMP1(n) static void tramp_##n(CPU *c) { tramp_run(c, (1##n) - 1000); }
+#define TRAMP10(p) TRAMP1(p##0) TRAMP1(p##1) TRAMP1(p##2) TRAMP1(p##3) TRAMP1(p##4) TRAMP1(p##5) TRAMP1(p##6) \
+                   TRAMP1(p##7) TRAMP1(p##8) TRAMP1(p##9)
+#define TRAMP100(p) TRAMP10(p##0) TRAMP10(p##1) TRAMP10(p##2) TRAMP10(p##3) TRAMP10(p##4) TRAMP10(p##5) TRAMP10(p##6) \
+                    TRAMP10(p##7) TRAMP10(p##8) TRAMP10(p##9)
+TRAMP100(0) TRAMP100(1) TRAMP100(2) TRAMP100(3) TRAMP100(4) TRAMP100(5) TRAMP100(6) TRAMP100(7) TRAMP100(8) TRAMP100(9)
+#define TRAMPF1(n) tramp_##n,
+#define TRAMPF10(p) TRAMPF1(p##0) TRAMPF1(p##1) TRAMPF1(p##2) TRAMPF1(p##3) TRAMPF1(p##4) TRAMPF1(p##5) TRAMPF1(p##6) \
+                    TRAMPF1(p##7) TRAMPF1(p##8) TRAMPF1(p##9)
+#define TRAMPF100(p) TRAMPF10(p##0) TRAMPF10(p##1) TRAMPF10(p##2) TRAMPF10(p##3) TRAMPF10(p##4) TRAMPF10(p##5) \
+                     TRAMPF10(p##6) TRAMPF10(p##7) TRAMPF10(p##8) TRAMPF10(p##9)
+static void (*const g_tramp_fn[TRAMPS])(CPU *) = {
+    TRAMPF100(0) TRAMPF100(1) TRAMPF100(2) TRAMPF100(3) TRAMPF100(4) TRAMPF100(5) TRAMPF100(6) TRAMPF100(7) TRAMPF100(8)
+    TRAMPF100(9)
+};
+/* The trampoline's site entry for the shim import e names, bound now if it has none; NULL when the pool is used up.
+ * Any thread may get here: a slot is claimed with an atomic add and published with a release store, and two threads
+ * binding the same import at once waste a slot, nothing else. */
+static const recomp64_site_t *shim_site(const cent_t *e, uint64_t target) {
+    uint32_t *slot = &((bind_t *)e->b)->tramp[e->idx];
+    uint32_t t = __atomic_load_n(slot, __ATOMIC_ACQUIRE);
+    if (!t) {
+        uint32_t n = __atomic_fetch_add(&g_ntramp, 1, __ATOMIC_RELAXED);
+        if (n >= TRAMPS) return NULL;
+        g_tramp[n].e = *e;
+        g_tramp[n].site.va = target;
+        g_tramp[n].site.fn = g_tramp_fn[n];
+        uint32_t none = 0;
+        t = __atomic_compare_exchange_n(slot, &none, n + 1, 0, __ATOMIC_RELEASE, __ATOMIC_ACQUIRE) ? n + 1 : none;
+    }
+    return &g_tramp[t - 1].site;
+}
+
+/* A call site's word did not name `target`: run it, and remember a lifted body, an import that forwards to one, or a
+ * shim's trampoline for the site. */
 void recomp64_dispatch_miss(CPU *c, uint64_t target, const recomp64_site_t **site) {
     dthread_t *d = dt_of(c);
     cent_t *e = lookup(d, target);
     if (site_cache_enabled()) {
         const recomp64_site_t *s = e->kind == K_BODY ? e->body
-                                 : e->kind == K_FWD && e->b->fwd_site ? &e->b->fwd_site[e->idx] : NULL;
-        if (s && s->va == target && s->fn) __atomic_store_n(site, s, __ATOMIC_RELAXED);
+                                 : e->kind == K_FWD && e->b->fwd_site ? &e->b->fwd_site[e->idx]
+                                 : e->kind == K_SHIM && e->b->tramp ? shim_site(e, target) : NULL;
+        /* release: a trampoline's entry was written just now; the lifted site loads the word and then reads through
+         * it, an address dependency, which orders the two loads */
+        if (s && s->va == target && s->fn) __atomic_store_n(site, s, __ATOMIC_RELEASE);
     }
     run(c, d, e, target);
 }
