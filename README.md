@@ -24,13 +24,15 @@ which is its first user. GPL-3.0-or-later; see `LICENSE` and `THIRD_PARTY_NOTICE
 
 ## Using it in a game repository
 
-Add it as a git subtree at `ext/android-win32-d3d9-host`:
+Add it as a git submodule at `ext/android-win32-d3d9-host`:
 
 ```powershell
-git subtree add --prefix ext/android-win32-d3d9-host https://github.com/Plastiquewind/android-win32-d3d9-host.git main --squash
-git subtree pull --prefix ext/android-win32-d3d9-host https://github.com/Plastiquewind/android-win32-d3d9-host.git main --squash   # updates
-git subtree push --prefix ext/android-win32-d3d9-host https://github.com/Plastiquewind/android-win32-d3d9-host.git <branch>        # host fixes made in the game
+git submodule add https://github.com/Plastiquewind/android-win32-d3d9-host.git ext/android-win32-d3d9-host
+git submodule update --remote ext/android-win32-d3d9-host   # later: move the pin to the latest main, then commit it
 ```
+
+Fixes made from a game are committed inside `ext/android-win32-d3d9-host` (switch it to `main` first; a submodule starts on a
+detached HEAD) and pushed here before the game commits the new pin.
 
 The game repository builds `host/*.c` with its own lifted code and its game layer, with `runtime/`, `host/` and the
 game layer's folder on the include path. The game provides:
