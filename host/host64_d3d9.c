@@ -72,6 +72,12 @@ static unsigned bucket_of(const void *native, unsigned kind) {
 }
 
 static void com_thunk(CPU *c);
+/* Interface kinds by name, looked up once at registration: the call path compares numbers, not names. */
+static int g_kind_d3d9 = -1, g_kind_vb = -1, g_kind_swapchain = -1;
+static int kind_named(const char *name) {
+    for (unsigned k = 0; k < NKINDS; k++) if (!strcmp(dxvk64_interfaces[k].name, name)) return (int)k;
+    return -1;
+}
 
 static uint64_t vtable_of(unsigned kind) {
     if (g_vtable[kind]) return g_vtable[kind];
@@ -167,20 +173,22 @@ static void destroy_obj(d3d_obj *o) {
 /* ---- the one shim behind every vtable slot ---- */
 /* HOST64_TRACE_D3D=1: render targets, back buffers, resets; =frames: draw/clear counts every 120 Presents;
  * =frame:N: every call of the device and its objects during the N-th frame (counted in Presents). */
-static int g_d3d_trace = -1;
+static int g_d3d_trace;
 static unsigned g_d3d_frame_at, g_d3d_frames_seen;
 static uint64_t g_last_vb_lock; static unsigned g_last_vb_size;
-static int d3d_traced(unsigned kind, unsigned slot) {
-    if (g_d3d_trace < 0) {
-        const char *v = getenv("HOST64_TRACE_D3D");
-        g_d3d_trace = !v ? 0 : !strcmp(v, "frames") ? 2 : !strncmp(v, "frame:", 6) ? 3 : 1;
-        if (g_d3d_trace == 3) g_d3d_frame_at = (unsigned)strtoul(v + 6, NULL, 10);
-    }
-    if (g_d3d_trace != 1) return 0;
+/* HOST64_TRACE_D3D, read once when the shims are registered, before the first Direct3D call. */
+static void d3d_trace_init(void) {
+    const char *v = getenv("HOST64_TRACE_D3D");
+    g_d3d_trace = !v ? 0 : !strcmp(v, "frames") ? 2 : !strncmp(v, "frame:", 6) ? 3 : 1;
+    if (g_d3d_trace == 3) g_d3d_frame_at = (unsigned)strtoul(v + 6, NULL, 10);
+}
+static int d3d_traced_slot(unsigned kind, unsigned slot) {
     if (kind == KIND_DEVICE) return slot == 14 || slot == 16 || slot == 17 || slot == 18 || slot == 28 || slot == 29 || slot == 34 ||
                                     (slot >= 37 && slot <= 40);
     return kind == 9 && slot <= 2;                              /* IDirect3DSurface9 reference counting */
 }
+/* Every Direct3D call asks, several times: inline, so that with tracing off it is one load and compare. */
+static inline int d3d_traced(unsigned kind, unsigned slot) { return g_d3d_trace == 1 && d3d_traced_slot(kind, slot); }
 
 /* The native side lists the modes of the one surface it has (the phone's native size). Windows lists every mode the
  * display supports, and a game that was configured for a smaller fullscreen size (1280x720, say) refuses to start when
@@ -739,22 +747,20 @@ static void com_thunk(CPU *c) {
     }
     uint64_t a[MAX_ARGS];
     a[0] = c->rdx; a[1] = c->r8; a[2] = c->r9;
-    for (int i = 3; i < MAX_ARGS; i++) {                      /* argument i is the (i+1)-th after rcx: [rsp + 8 + 8*(i+1)] */
+    /* argument i is the (i+1)-th after rcx: [rsp + 8 + 8*(i+1)]. One check for the whole span, the usual case; word
+     * by word only where it ends past the committed stack. */
+    const uint64_t *stack = (const uint64_t *)void_guest64_mapped(c->rsp + 40, 8ull * (MAX_ARGS - 3));
+    if (stack) memcpy(a + 3, stack, 8ull * (MAX_ARGS - 3));
+    else for (int i = 3; i < MAX_ARGS; i++) {
         const uint64_t *w = (const uint64_t *)void_guest64_mapped(c->rsp + 8 + 8ull * (uint64_t)(i + 1), 8);
         a[i] = w ? *w : 0;
     }
     if (kind == KIND_DEVICE && slot == SLOT_SETNPATCH) a[0] = c->xmm[1].u64[0] & 0xFFFFFFFFull;
     /* Present(src, dst, hDestWindowOverride, dirty): the guest's window handle means nothing to the native side, which
      * has one surface and refuses an override. A game names its own window here, so dropping it changes nothing. */
-    static int swapchain_kind = -2;                            /* looked up once: this runs on every Direct3D call */
-    if (swapchain_kind == -2) {
-        swapchain_kind = -1;
-        for (unsigned k = 0; k < NKINDS; k++) if (!strcmp(dxvk64_interfaces[k].name, "IDirect3DSwapChain9")) swapchain_kind = (int)k;
-    }
-    if ((kind == KIND_DEVICE && slot == 17) || (slot == 3 && (int)kind == swapchain_kind)) a[2] = 0;
+    if ((kind == KIND_DEVICE && slot == 17) || (slot == 3 && (int)kind == g_kind_swapchain)) a[2] = 0;
     g_d3d_call.kind = kind; g_d3d_call.slot = slot; memcpy(g_d3d_call.args, a, sizeof g_d3d_call.args);
     uint64_t r;
-    d3d_traced(kind, slot);                                    /* reads HOST64_TRACE_D3D once */
     if (g_d3d_trace == 2 && kind == KIND_DEVICE) {             /* HOST64_TRACE_D3D=frames: one line per 120 Presents */
         static unsigned draws, clears, textures, locks, frames;
         if (slot >= 81 && slot <= 84) draws++;                 /* DrawPrimitive, DrawIndexedPrimitive and the UP forms */
@@ -773,7 +779,7 @@ static void com_thunk(CPU *c) {
     }
     if (g_d3d_trace == 3 && kind == KIND_DEVICE && slot == 17) g_d3d_frames_seen++;
     if (d3d_traced(kind, slot)) fprintf(stderr, "[d3d9] %s slot %u (%llx %llx %llx)\n", dxvk64_interfaces[kind].name, slot, (unsigned long long)a[0], (unsigned long long)a[1], (unsigned long long)a[2]);
-    if ((slot == 6 || slot == 7) && !strcmp(dxvk64_interfaces[kind].name, "IDirect3D9") && adapter_modes(kind, o, slot, a, &r)) {
+    if ((slot == 6 || slot == 7) && (int)kind == g_kind_d3d9 && adapter_modes(kind, o, slot, a, &r)) {
         c->rax = (uint32_t)r;
         return;
     }
@@ -795,7 +801,7 @@ static void com_thunk(CPU *c) {
         const float *f = (const float *)void_guest64_mapped(a[1], 16);
         for (unsigned i = 0; f && i < (unsigned)a[2] && i < 32; i++) fprintf(stderr, "[d3d9]   c%u = %g %g %g %g\n", (unsigned)a[0] + i, f[i*4], f[i*4+1], f[i*4+2], f[i*4+3]);
     }
-    if (frame_traced && slot == 12 && !strcmp(dxvk64_interfaces[kind].name, "IDirect3DVertexBuffer9")) {
+    if (frame_traced && slot == 12 && (int)kind == g_kind_vb) {
         const float *f = g_last_vb_lock && g_last_vb_size ? (const float *)void_guest64_mapped(g_last_vb_lock, g_last_vb_size < 112 ? g_last_vb_size : 112) : NULL;
         for (unsigned i = 0; f && i < 28 && i < g_last_vb_size / 4; i++) fprintf(stderr, "%s%g", i ? " " : "[d3d9]   vb ", f[i]);
         fprintf(stderr, "\n");
@@ -812,7 +818,7 @@ static void com_thunk(CPU *c) {
         else if (slot == 7) event_lag_poll(o, a, &r);
     }
     if (g_knobs && slot == 11 && r == 0 && buf_kind(kind)) buf_locked(o, a);
-    if (slot == 11 && !r && !strcmp(dxvk64_interfaces[kind].name, "IDirect3DVertexBuffer9")) {
+    if (slot == 11 && !r && (int)kind == g_kind_vb) {
         const uint64_t *pp = (const uint64_t *)void_guest64_mapped(a[2], 8); g_last_vb_lock = pp ? *pp : 0; g_last_vb_size = (unsigned)a[1];   /* Lock(offset, size, ppbData, flags) */
     }
     if (frame_traced) fprintf(stderr, "[d3d9]   slot %u -> %x\n", slot, (unsigned)r);
@@ -826,6 +832,10 @@ static void d_Direct3DCreate9(CPU *c) { c->rax = void_dxvk64_native_create9((uin
 void void_d3d9_64_register(void) {
     if (g_registered) return;
     g_registered = 1;
+    d3d_trace_init();
+    g_kind_d3d9 = kind_named("IDirect3D9");
+    g_kind_vb = kind_named("IDirect3DVertexBuffer9");
+    g_kind_swapchain = kind_named("IDirect3DSwapChain9");
     for (unsigned k = 0; k < NKINDS; k++)
         for (int s = 0; s < dxvk64_interfaces[k].count; s++) {
             char *name = (char *)malloc(32);
