@@ -300,8 +300,24 @@ static int knob_list_has(const char *word, int n) {
     }
     return 0;
 }
+/* knob "rtfmt F G ...": skip, only, force and the decls counts apply only to draws while render target 0 has one of
+ * those D3DFORMAT numbers (114 is R32F), so the passes that share vertex formats can be told apart. */
+static int g_rt0_fmt = -1;
+static int surface_format(uint64_t guest) {
+    d3d_obj *t = guest ? find_obj(guest) : NULL;
+    uint64_t buf = t ? void_heap64_alloc(64, 1) : 0;
+    int fmt = -1;
+    if (buf) {
+        uint64_t ga[1] = { buf };
+        const uint32_t *d = (const uint32_t *)void_guest64_mapped(buf, 32);
+        if (void_dxvk64_native_call(t->kind, t->native, 12, ga) == 0 && d) fmt = (int)d[0];   /* GetDesc: Format first */
+        void_heap64_free(buf);
+    }
+    return fmt;
+}
+static int knobs_rt_match(void) { return !knob("rtfmt ") || knob_list_has("rtfmt", g_rt0_fmt); }
 static int knobs_drop(unsigned kind, unsigned slot) {
-    if (kind != KIND_DEVICE || (slot != 81 && slot != 82) || g_cur_decl < 0) return 0;
+    if (kind != KIND_DEVICE || (slot != 81 && slot != 82) || g_cur_decl < 0 || !knobs_rt_match()) return 0;
     if (knob("skip ") && knob_list_has("skip", g_cur_decl)) return 1;
     if (knob("only ") && !knob_list_has("only", g_cur_decl)) return 1;
     return 0;
@@ -552,7 +568,8 @@ static void knobs_pixscissor_restore(void) {
 /* knob "force N M ..." with any of noz, noalphatest, noblend, nocull, nostencil, noscissor, colorwrite: those render
  * states are set off (colour writes on) right before each draw of the listed vertex formats, and left so. */
 static void knobs_force(void *device, unsigned slot, const uint64_t *args) {
-    if ((slot != 81 && slot != 82) || g_cur_decl < 0 || !knob("force ") || !knob_list_has("force", g_cur_decl)) return;
+    if ((slot != 81 && slot != 82) || g_cur_decl < 0 || !knob("force ") || !knob_list_has("force", g_cur_decl)
+        || !knobs_rt_match()) return;
     static const struct { const char *word; uint32_t state, value; } k[] = {
         { "noz", 7, 0 }, { "noalphatest", 15, 0 }, { "noblend", 27, 0 }, { "nocull", 22, 1 }, { "nostencil", 52, 0 },
         { "noscissor", 174, 0 }, { "colorwrite", 168, 0xF },
@@ -601,7 +618,10 @@ static void knobs_after(unsigned kind, unsigned slot, const uint64_t *a, uint64_
     if (kind == KIND_DEVICE) {
         if (slot == 81 || slot == 82) {
             g_kst.draws++;
-            if (g_cur_decl >= 0) { g_decl[g_cur_decl].draws++; if (g_stream0_freq != 1) g_decl[g_cur_decl].instanced++; }
+            if (g_cur_decl >= 0 && knobs_rt_match()) {
+                g_decl[g_cur_decl].draws++;
+                if (g_stream0_freq != 1) g_decl[g_cur_decl].instanced++;
+            }
             if (g_magenta_device) {                                 /* the game's pixel shader again */
                 uint64_t av[1] = { g_cur_ps };
                 void_dxvk64_native_call(KIND_DEVICE, g_magenta_device, 107, av);
@@ -618,6 +638,7 @@ static void knobs_after(unsigned kind, unsigned slot, const uint64_t *a, uint64_
             if ((uint32_t)a[0] == 0) g_stream0_freq = (uint32_t)a[1];
         } else if (slot == 87 && knob("decls")) decls_set(a[0]);    /* SetVertexDeclaration */
         else if (slot == 89) g_cur_decl = -1;                        /* SetFVF */
+        else if (slot == 37 && a[0] == 0 && knob("rtfmt")) g_rt0_fmt = surface_format(a[1]);   /* SetRenderTarget(0, s) */
         return;
     }
     if ((int)kind != query_kind) return;
