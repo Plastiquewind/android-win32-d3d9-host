@@ -88,7 +88,13 @@ static int h_spawn(void (*fn)(void *), void *arg, uint64_t stack) {
 static void h_exit_thread(void) { pthread_exit(NULL); }
 
 /* The host lock itself: a futex word, 0 free, 1 held, 2 held with sleepers. Shims are short, so a waiter spins a
- * little before it sleeps; a shim that blocks drops the lock first (void_sched64_wait_keys). */
+ * little before it sleeps; a shim that blocks drops the lock first (void_sched64_wait_keys). How long it spins: a port
+ * whose threads hand the lock back and forth often can raise it in port_game.h (PORT_HOST64_LOCK_SPIN, yields; a
+ * futex sleep and wake costs far more than a short shim holds the lock, but spinning burns the core meanwhile), and
+ * HOST64_LOCK_SPIN in userdata/env.txt overrides it for a test. */
+#ifndef PORT_HOST64_LOCK_SPIN
+#define PORT_HOST64_LOCK_SPIN 200
+#endif
 static uint32_t g_hl;
 static int hl_try(void) {
     uint32_t v = 0;
@@ -96,7 +102,9 @@ static int hl_try(void) {
 }
 static void hl_acquire(void) {
     if (hl_try()) return;
-    for (int i = 0; i < 200; i++) {
+    static int spin = -1;                                    /* the first contended acquire reads it; a race reads it twice */
+    if (spin < 0) { const char *v = getenv("HOST64_LOCK_SPIN"); spin = v && *v ? atoi(v) : PORT_HOST64_LOCK_SPIN; }
+    for (int i = 0; i < spin; i++) {
 #if defined(__aarch64__)
         __asm__ __volatile__("yield");
 #elif defined(__x86_64__) || defined(__i386__)

@@ -34,6 +34,9 @@
 #define PORT_HOST_STACK_SIZE (64u << 20)
 /* 1: Turnip renders in sysmem unless the player's turnip-flags.txt says "gmem". */
 #define PORT_TURNIP_SYSMEM 0
+/* 64-bit games: how many times a thread retries the host lock before it sleeps (200 when not defined). Raise it
+ * when a profile shows the game thread asleep waiting for the lock; measure fps and temperature both ways. */
+/* #define PORT_HOST64_LOCK_SPIN 200 */
 
 /* ------------------------------------------------------------- tables */
 /* System DLLs the host answers itself besides its own list (pe.c): no file is looked for. */
