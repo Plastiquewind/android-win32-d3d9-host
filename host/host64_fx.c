@@ -1869,8 +1869,11 @@ static sh_node *sh_ct_nodes(const uint8_t *b, uint32_t size, uint32_t count, uin
             sh_node x = p;
             x.first = x.children = 0; x.elements = 1;
             if (p.elements > 1) {                                                 /* element e of an array */
-                uint32_t per = p.regs / p.elements;
-                x.reg = p.reg + e * per; x.regs = per;
+                /* What one element takes comes from the type: RegisterCount stops after the last element the shader
+                   uses, so g[7] with two samplers in use counts 2 registers, and element 1 still sits one past 0. */
+                uint32_t per = sh_type_regs(b, size, p.type, 0) / p.elements;
+                uint32_t at = e * per;
+                x.reg = p.reg + at; x.regs = at >= p.regs ? 0 : p.regs - at < per ? p.regs - at : per;
             } else {                                                              /* member e of a struct */
                 if (minfo + 8ull * (e + 1) <= size) { x.name = sh_u32(b, minfo + 8 * e); x.type = sh_u32(b, minfo + 8 * e + 4); }
                 else x.type = 0;
@@ -1997,7 +2000,8 @@ static uint32_t sh_ct_set(CPU *c, const sh_ctable *t, uint64_t device, int i, co
     if (regs > 256) regs = 256;
     float *buf = (float *)calloc(4ull * regs + 4, sizeof(float));
     if (!buf) return DX_E_OUTOFMEMORY;
-    uint32_t regs_per = regs / elements ? regs / elements : 1;
+    uint32_t regs_per = sh_type_regs(b, t->size, type, 0) / elements;            /* not regs / elements: see sh_ct_nodes */
+    if (!regs_per) regs_per = 1;
     for (uint32_t e = 0; e < elements && e * per < n; e++)
         for (uint32_t r = 0; r < regs_per && e * regs_per + r < regs; r++)
             for (uint32_t k = 0; k < 4; k++) {
