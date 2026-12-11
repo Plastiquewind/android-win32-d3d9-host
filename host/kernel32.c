@@ -59,6 +59,53 @@ WINAPI_EXPORT(K32, QueryPerformanceFrequency, 1)
 static uint64_t qpc_base_ticks, qpc_base_units, qpc_mult;
 static int qpc_self_sync;
 
+/* The counter's rate from a measurement: CNTFRQ_EL0 when the measured rate agrees with it within 1%, else the
+ * measured rate, snapped to a common timer clock within 0.1%. Firmware sets CNTFRQ_EL0, and some leave it wrong
+ * (an Exynos 2100 reports 458190866 Hz for a 26 MHz counter); Linux takes the rate from the device tree then, so
+ * clock_gettime stays right while the register lies. 0 when the measurement is unusable. */
+uint64_t void_counter_rate(uint64_t reported, uint64_t ticks, uint64_t elapsed_ns)
+{
+    if (!ticks || elapsed_ns < 1000000u) return reported;
+    const double measured = (double)ticks * 1e9 / (double)elapsed_ns;
+    if (reported && measured > (double)reported * 0.99 && measured < (double)reported * 1.01) return reported;
+    static const uint64_t common[] = { 1000000000u, 100000000u, 54000000u, 52000000u, 50000000u, 38400000u,
+                                       26000000u, 25000000u, 24576000u, 24000000u, 19200000u };
+    for (unsigned i = 0; i < sizeof common / sizeof *common; ++i)
+        if (measured > (double)common[i] * 0.999 && measured < (double)common[i] * 1.001) return common[i];
+    return measured >= 1.0 ? (uint64_t)(measured + 0.5) : 0;
+}
+
+static inline uint64_t counter_read(void)
+{
+    uint64_t ticks;
+    __asm__ volatile("isb\n\tmrs %0, cntvct_el0" : "=r"(ticks) :: "memory");
+    return ticks;
+}
+
+/* The counter's real rate, measured once against CLOCK_MONOTONIC over 20 ms (a measurement error near 1e-4,
+ * well inside the snapping window). The guest's RDTSC (recomp_types.h) and QueryPerformanceCounter use it. */
+uint64_t void_counter_hz;
+static void counter_calibrate(void)
+{
+    uint64_t reported;
+    __asm__ volatile("mrs %0, cntfrq_el0" : "=r"(reported));
+    const uint64_t ns0 = void_monotonic_ns(), ticks0 = counter_read();
+    uint64_t ns1;
+    do ns1 = void_monotonic_ns(); while (ns1 - ns0 < 20000000u);
+    const uint64_t ticks1 = counter_read();
+    const uint64_t rate = void_counter_rate(reported, ticks1 - ticks0, ns1 - ns0);
+    if (rate != reported)
+        void_log("[time] CNTFRQ_EL0 says %llu Hz, the counter runs at %llu Hz; using the measured rate",
+                 (unsigned long long)reported, (unsigned long long)rate);
+    __atomic_store_n(&void_counter_hz, rate, __ATOMIC_RELEASE);
+}
+uint64_t void_counter_frequency(void)
+{
+    static pthread_once_t once = PTHREAD_ONCE_INIT;
+    pthread_once(&once, counter_calibrate);
+    return __atomic_load_n(&void_counter_hz, __ATOMIC_ACQUIRE);
+}
+
 static inline uint64_t qpc_counter(void)
 {
     uint64_t ticks;
@@ -71,8 +118,7 @@ static inline uint64_t qpc_counter(void)
 
 static __attribute__((noinline, cold)) uint64_t qpc_start(void)
 {
-    uint64_t freq;
-    __asm__ volatile("mrs %0, cntfrq_el0" : "=r"(freq));
+    const uint64_t freq = void_counter_frequency();
     qpc_self_sync = (getauxval(AT_HWCAP2) & (1ul << 19)) != 0;   /* HWCAP2_ECV */
     if (!boot_ns) (void)void_tick_ms();
     const uint64_t units = (void_monotonic_ns() - boot_ns) / 100u;
