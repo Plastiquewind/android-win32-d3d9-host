@@ -160,6 +160,22 @@ static int map_path(const char *guest, char *host, size_t cap) {
     fold_into(host, cap, rest);
     return 1;
 }
+/* A folder above both roots ("C:", "C:\\Users"): it exists on Windows, though nothing below the roots is mapped here. */
+static int above_roots(const char *guest) {
+    char tmp[600], full[600], lower[600];
+    norm_copy(tmp, sizeof tmp, guest, 0);
+    if (tmp[0] && tmp[1] == ':') snprintf(full, sizeof full, "%s", tmp);
+    else if (tmp[0] == '/') snprintf(full, sizeof full, "%c:%s", g_cwd[0], tmp);
+    else snprintf(full, sizeof full, "%s/%s", g_cwd, tmp);
+    collapse(full);
+    norm_copy(lower, sizeof lower, full, 1);
+    size_t n = strlen(lower);
+    if (n && lower[n - 1] == '/') lower[--n] = 0;          /* "c:/" -> "c:" */
+    const char *const roots[] = { g_guest_root, g_guest_home };
+    for (int i = 0; i < 2; i++)
+        if (!strncmp(roots[i], lower, n) && roots[i][n] == '/') return 1;
+    return 0;
+}
 int void_files64_resolve(const char *guest, char *host, size_t cap) { return map_path(guest, host, cap); }
 void void_files64_set_cwd(const char *guest_dir) { norm_copy(g_cwd, sizeof g_cwd, guest_dir, 0); }
 static int path_ansi(uint64_t va, char *out, size_t cap) {
@@ -510,13 +526,17 @@ static void f_UnmapViewOfFile(CPU *c) { c->rax = void_vm64_free(A0(c)) == 0; if 
 /* ---- file system queries and changes ---- */
 static void f_GetFileAttributesA(CPU *c) {
     char g[600], host[1500];
-    if (!path_ansi(A0(c), g, sizeof g) || !map_path(g, host, sizeof host) || !exists(host)) { f_error(ERR_FILE_NOT_FOUND); c->rax = 0xFFFFFFFFu; return; }
+    if (!path_ansi(A0(c), g, sizeof g)) { f_error(ERR_FILE_NOT_FOUND); c->rax = 0xFFFFFFFFu; return; }
+    if (above_roots(g)) { c->rax = 0x10u; return; }          /* FILE_ATTRIBUTE_DIRECTORY */
+    if (!map_path(g, host, sizeof host) || !exists(host)) { f_error(ERR_FILE_NOT_FOUND); c->rax = 0xFFFFFFFFu; return; }
     c->rax = is_dir(host) ? 0x10u : 0x80u;
 }
 static void f_SetFileAttributesA(CPU *c) { c->rax = 1; }
 static void f_CreateDirectory(CPU *c, int wide) {
     char g[600], host[1500];
-    if (!(wide ? path_wide(A0(c), g, sizeof g) : path_ansi(A0(c), g, sizeof g)) || !map_path(g, host, sizeof host)) { f_error(3); c->rax = 0; return; }
+    if (!(wide ? path_wide(A0(c), g, sizeof g) : path_ansi(A0(c), g, sizeof g))) { f_error(3); c->rax = 0; return; }
+    if (above_roots(g)) { f_error(ERR_ALREADY_EXISTS); c->rax = 0; return; }
+    if (!map_path(g, host, sizeof host)) { f_error(3); c->rax = 0; return; }
     if (exists(host)) { f_error(ERR_ALREADY_EXISTS); c->rax = 0; return; }
     if (host_mkdir(host)) { f_error(3); c->rax = 0; return; }
     c->rax = 1;
