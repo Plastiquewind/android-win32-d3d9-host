@@ -373,7 +373,12 @@ static uint32_t tx_load(CPU *c, uint64_t device, const uint8_t *d, uint32_t size
         for (uint32_t l = 0; l < t.mips; l++) {
             uint32_t lw = t.width >> l ? t.width >> l : 1, lh = t.height >> l ? t.height >> l : 1;
             uint32_t pitch = tx_pitch(t.format, lw), rows = tx_rows(t.format, lh), bytes = pitch * rows;
-            if ((uint64_t)off + bytes > size) goto done;
+            if ((uint64_t)off + bytes > size) {
+                static int short_logged;
+                if (short_logged++ < 20) fprintf(stderr, "[d3dx] texture data ends before level %u of %u (%ux%u format 0x%x, %u bytes)\n",
+                                                 l, t.mips, t.width, t.height, t.format, size);
+                goto done;
+            }
             if (l >= skip && l - skip < levels) {
                 uint32_t dl = l - skip;
                 uint64_t la[5] = { dl, lr, 0, 0, 0 }, ua[2] = { dl, 0 };
@@ -446,7 +451,316 @@ static void d_CreateCubeTextureFromFileExA(CPU *c) {
                      (uint32_t)dx_stack(c, 6), (uint32_t)dx_stack(c, 7), dx_stack(c, 10), dx_stack(c, 12), 1);
     free(d);
 }
-static void d_FilterTexture(CPU *c) { c->rax = DX_OK; }        /* the levels come from the file; nothing to regenerate yet */
+/* ---- D3DXFilterTexture(texture, palette, srcLevel, filter): every level below srcLevel is made again from the one
+ * above it with a 2x2 box filter, as D3DX does by default. Block-compressed levels are decoded to RGBA, filtered and
+ * encoded again. Textures, cube textures (each face) and volume textures (2x2x2) are handled; a level that cannot be
+ * locked (a D3DPOOL_DEFAULT texture that is not dynamic) or a format this file does not know is logged and skipped,
+ * so the call never fails where Windows would succeed. */
+typedef struct { uint8_t r, g, b, a; } tx_px;
+
+static void tx_565(uint16_t c, tx_px *p) {
+    p->r = (uint8_t)((c >> 11) * 255 / 31); p->g = (uint8_t)(((c >> 5) & 63) * 255 / 63); p->b = (uint8_t)((c & 31) * 255 / 31);
+}
+static uint16_t tx_to565(const tx_px *p) {
+    return (uint16_t)(((p->r * 31 + 127) / 255) << 11 | ((p->g * 63 + 127) / 255) << 5 | (p->b * 31 + 127) / 255);
+}
+/* The four colours of a DXTn colour block; `dxt1` allows the 3-colour mode (c0 <= c1) with a transparent fourth. */
+static void tx_palette(uint16_t c0, uint16_t c1, int dxt1, tx_px p[4]) {
+    tx_565(c0, &p[0]); tx_565(c1, &p[1]);
+    p[0].a = p[1].a = 255;
+    if (c0 > c1 || !dxt1) {
+        p[2].r = (uint8_t)((2 * p[0].r + p[1].r) / 3); p[2].g = (uint8_t)((2 * p[0].g + p[1].g) / 3); p[2].b = (uint8_t)((2 * p[0].b + p[1].b) / 3);
+        p[3].r = (uint8_t)((p[0].r + 2 * p[1].r) / 3); p[3].g = (uint8_t)((p[0].g + 2 * p[1].g) / 3); p[3].b = (uint8_t)((p[0].b + 2 * p[1].b) / 3);
+        p[2].a = p[3].a = 255;
+    } else {
+        p[2].r = (uint8_t)((p[0].r + p[1].r) / 2); p[2].g = (uint8_t)((p[0].g + p[1].g) / 2); p[2].b = (uint8_t)((p[0].b + p[1].b) / 2);
+        p[2].a = 255;
+        p[3].r = p[3].g = p[3].b = p[3].a = 0;
+    }
+}
+/* One DXTn colour block (8 bytes) into 16 pixels. */
+static void tx_color_block_dec(const uint8_t *b, tx_px out[16], int dxt1) {
+    uint16_t c0 = (uint16_t)(b[0] | b[1] << 8), c1 = (uint16_t)(b[2] | b[3] << 8);
+    uint32_t ix = (uint32_t)b[4] | (uint32_t)b[5] << 8 | (uint32_t)b[6] << 16 | (uint32_t)b[7] << 24;
+    tx_px p[4];
+    tx_palette(c0, c1, dxt1, p);
+    for (int i = 0; i < 16; i++) out[i] = p[(ix >> (2 * i)) & 3];
+}
+/* 16 pixels into one colour block: the endpoints are the ends of the block's colour range along its widest axis,
+ * each pixel takes the nearest of the four colours. With `punch` (DXT1 with alpha), pixels under half alpha take the
+ * transparent index of the 3-colour mode. */
+static void tx_color_block_enc(const tx_px in[16], uint8_t *b, int punch) {
+    int lo[3] = { 255, 255, 255 }, hi[3] = { 0, 0, 0 }, any_clear = 0;
+    for (int i = 0; i < 16; i++) {
+        if (punch && in[i].a < 128) { any_clear = 1; continue; }
+        const uint8_t v[3] = { in[i].r, in[i].g, in[i].b };
+        for (int k = 0; k < 3; k++) { if (v[k] < lo[k]) lo[k] = v[k]; if (v[k] > hi[k]) hi[k] = v[k]; }
+    }
+    if (lo[0] > hi[0]) { lo[0] = lo[1] = lo[2] = hi[0] = hi[1] = hi[2] = 0; }
+    /* the axis: the channel with the widest range decides which corner pairs the others take */
+    int axis = 0;
+    for (int k = 1; k < 3; k++) if (hi[k] - lo[k] > hi[axis] - lo[axis]) axis = k;
+    tx_px e0 = { (uint8_t)hi[0], (uint8_t)hi[1], (uint8_t)hi[2], 255 }, e1 = { (uint8_t)lo[0], (uint8_t)lo[1], (uint8_t)lo[2], 255 };
+    {   /* channels that fall as the axis rises swap their ends */
+        int cov[3] = { 0, 0, 0 }, n = 0, mean[3] = { 0, 0, 0 };
+        for (int i = 0; i < 16; i++) if (!(punch && in[i].a < 128)) { mean[0] += in[i].r; mean[1] += in[i].g; mean[2] += in[i].b; n++; }
+        if (n) for (int k = 0; k < 3; k++) mean[k] /= n;
+        for (int i = 0; i < 16; i++) {
+            if (punch && in[i].a < 128) continue;
+            const int v[3] = { in[i].r - mean[0], in[i].g - mean[1], in[i].b - mean[2] };
+            for (int k = 0; k < 3; k++) cov[k] += v[k] * v[axis];
+        }
+        uint8_t *a0 = &e0.r, *a1 = &e1.r;
+        for (int k = 0; k < 3; k++) if (cov[k] < 0) { uint8_t t = a0[k]; a0[k] = a1[k]; a1[k] = t; }
+    }
+    uint16_t c0 = tx_to565(&e0), c1 = tx_to565(&e1);
+    int three = punch && any_clear;
+    if (three ? c0 > c1 : c0 < c1) { uint16_t t = c0; c0 = c1; c1 = t; }
+    if (!three && c0 == c1) {                               /* one colour: index 0 everywhere */
+        b[0] = (uint8_t)c0; b[1] = (uint8_t)(c0 >> 8); b[2] = (uint8_t)c1; b[3] = (uint8_t)(c1 >> 8);
+        b[4] = b[5] = b[6] = b[7] = 0;
+        return;
+    }
+    b[0] = (uint8_t)c0; b[1] = (uint8_t)(c0 >> 8); b[2] = (uint8_t)c1; b[3] = (uint8_t)(c1 >> 8);
+    tx_px pal[4];
+    tx_palette(c0, c1, 1, pal);                             /* the four colours as the decoder makes them */
+    uint32_t ix = 0;
+    for (int i = 0; i < 16; i++) {
+        int best = 0, bestd = 1 << 30;
+        if (three && in[i].a < 128) best = 3;
+        else for (int k = 0; k < (three ? 3 : 4); k++) {
+            int dr = in[i].r - pal[k].r, dg = in[i].g - pal[k].g, db = in[i].b - pal[k].b;
+            int d = dr * dr + dg * dg + db * db;
+            if (d < bestd) { bestd = d; best = k; }
+        }
+        ix |= (uint32_t)best << (2 * i);
+    }
+    b[4] = (uint8_t)ix; b[5] = (uint8_t)(ix >> 8); b[6] = (uint8_t)(ix >> 16); b[7] = (uint8_t)(ix >> 24);
+}
+static void tx_alpha5_dec(const uint8_t *b, tx_px out[16]) {
+    uint8_t a[8] = { b[0], b[1] };
+    if (a[0] > a[1]) for (int i = 0; i < 6; i++) a[2 + i] = (uint8_t)(((6 - i) * a[0] + (1 + i) * a[1]) / 7);
+    else { for (int i = 0; i < 4; i++) a[2 + i] = (uint8_t)(((4 - i) * a[0] + (1 + i) * a[1]) / 5); a[6] = 0; a[7] = 255; }
+    uint64_t bits = 0;
+    for (int i = 0; i < 6; i++) bits |= (uint64_t)b[2 + i] << (8 * i);
+    for (int i = 0; i < 16; i++) out[i].a = a[(bits >> (3 * i)) & 7];
+}
+static void tx_alpha5_enc(const tx_px in[16], uint8_t *b) {
+    uint8_t lo = 255, hi = 0;
+    for (int i = 0; i < 16; i++) { if (in[i].a < lo) lo = in[i].a; if (in[i].a > hi) hi = in[i].a; }
+    b[0] = hi; b[1] = lo;                                   /* hi > lo: the 8-value mode; equal: every index 0 */
+    uint64_t bits = 0;
+    if (hi > lo) {
+        uint8_t a[8] = { hi, lo };
+        for (int i = 0; i < 6; i++) a[2 + i] = (uint8_t)(((6 - i) * hi + (1 + i) * lo) / 7);
+        for (int i = 0; i < 16; i++) {
+            int best = 0, bestd = 256;
+            for (int k = 0; k < 8; k++) { int d = abs((int)in[i].a - a[k]); if (d < bestd) { bestd = d; best = k; } }
+            bits |= (uint64_t)best << (3 * i);
+        }
+    }
+    for (int i = 0; i < 6; i++) b[2 + i] = (uint8_t)(bits >> (8 * i));
+}
+
+/* Plain formats this filter reads and writes: bytes per pixel, else 0. */
+static uint32_t tx_plain_unit(uint32_t f) {
+    switch (f) {
+    case 21: case 22: case 32: case 33: return 4;
+    case 23: case 24: case 25: case 26: case 51: return 2;
+    case 28: case 50: return 1;
+    default: return 0;
+    }
+}
+static int tx_dxt_kind(uint32_t f) {                        /* 1, 3 or 5 for DXT1, DXT2/3, DXT4/5; 0 otherwise */
+    if (f == TX_FOURCC('D', 'X', 'T', '1')) return 1;
+    if (f == TX_FOURCC('D', 'X', 'T', '2') || f == TX_FOURCC('D', 'X', 'T', '3')) return 3;
+    if (f == TX_FOURCC('D', 'X', 'T', '4') || f == TX_FOURCC('D', 'X', 'T', '5')) return 5;
+    return 0;
+}
+static void tx_pixel_get(uint32_t f, const uint8_t *s, tx_px *p) {
+    uint16_t v = (uint16_t)(s[0] | (tx_plain_unit(f) > 1 ? s[1] << 8 : 0));
+    switch (f) {
+    case 21: case 22: p->b = s[0]; p->g = s[1]; p->r = s[2]; p->a = f == 21 ? s[3] : 255; break;
+    case 32: case 33: p->r = s[0]; p->g = s[1]; p->b = s[2]; p->a = f == 32 ? s[3] : 255; break;
+    case 23: tx_565(v, p); p->a = 255; break;
+    case 24: case 25: p->r = (uint8_t)(((v >> 10) & 31) * 255 / 31); p->g = (uint8_t)(((v >> 5) & 31) * 255 / 31);
+                      p->b = (uint8_t)((v & 31) * 255 / 31); p->a = f == 25 ? ((v & 0x8000) ? 255 : 0) : 255; break;
+    case 26: p->r = (uint8_t)(((v >> 8) & 15) * 17); p->g = (uint8_t)(((v >> 4) & 15) * 17); p->b = (uint8_t)((v & 15) * 17);
+             p->a = (uint8_t)((v >> 12) * 17); break;
+    case 28: p->r = p->g = p->b = 0; p->a = s[0]; break;
+    case 50: p->r = p->g = p->b = s[0]; p->a = 255; break;
+    case 51: p->r = p->g = p->b = s[0]; p->a = s[1]; break;
+    }
+}
+static void tx_pixel_put(uint32_t f, uint8_t *d, const tx_px *p) {
+    uint16_t v = 0;
+    switch (f) {
+    case 21: case 22: d[0] = p->b; d[1] = p->g; d[2] = p->r; d[3] = f == 21 ? p->a : 255; return;
+    case 32: case 33: d[0] = p->r; d[1] = p->g; d[2] = p->b; d[3] = f == 32 ? p->a : 255; return;
+    case 28: d[0] = p->a; return;
+    case 50: d[0] = p->r; return;
+    case 51: d[0] = p->r; d[1] = p->a; return;
+    case 23: v = tx_to565(p); break;
+    case 24: case 25: v = (uint16_t)(((p->r * 31 + 127) / 255) << 10 | ((p->g * 31 + 127) / 255) << 5 | (p->b * 31 + 127) / 255);
+                      if (f == 25 && p->a >= 128) v |= 0x8000; break;
+    case 26: v = (uint16_t)((p->a + 8) / 17 << 12 | (p->r + 8) / 17 << 8 | (p->g + 8) / 17 << 4 | (p->b + 8) / 17); break;
+    }
+    d[0] = (uint8_t)v; d[1] = (uint8_t)(v >> 8);
+}
+/* A locked level (pitch, bits) into w*h RGBA pixels, and back. */
+static void tx_level_read(uint32_t f, const uint8_t *bits, int32_t pitch, uint32_t w, uint32_t h, tx_px *out) {
+    int kind = tx_dxt_kind(f);
+    if (!kind) {
+        uint32_t u = tx_plain_unit(f);
+        for (uint32_t y = 0; y < h; y++) for (uint32_t x = 0; x < w; x++) tx_pixel_get(f, bits + (size_t)y * (uint32_t)pitch + (size_t)x * u, &out[(size_t)y * w + x]);
+        return;
+    }
+    uint32_t bs = kind == 1 ? 8 : 16;
+    for (uint32_t by = 0; by < (h + 3) / 4; by++)
+        for (uint32_t bx = 0; bx < (w + 3) / 4; bx++) {
+            const uint8_t *b = bits + (size_t)by * (uint32_t)pitch + (size_t)bx * bs;
+            tx_px px[16];
+            tx_color_block_dec(b + (kind == 1 ? 0 : 8), px, kind == 1);
+            if (kind == 3) for (int i = 0; i < 16; i++) px[i].a = (uint8_t)(((b[i / 2] >> (4 * (i & 1))) & 15) * 17);
+            if (kind == 5) tx_alpha5_dec(b, px);
+            for (int i = 0; i < 16; i++) {
+                uint32_t x = bx * 4 + (uint32_t)(i & 3), y = by * 4 + (uint32_t)(i >> 2);
+                if (x < w && y < h) out[(size_t)y * w + x] = px[i];
+            }
+        }
+}
+static void tx_level_write(uint32_t f, uint8_t *bits, int32_t pitch, uint32_t w, uint32_t h, const tx_px *in) {
+    int kind = tx_dxt_kind(f);
+    if (!kind) {
+        uint32_t u = tx_plain_unit(f);
+        for (uint32_t y = 0; y < h; y++) for (uint32_t x = 0; x < w; x++) tx_pixel_put(f, bits + (size_t)y * (uint32_t)pitch + (size_t)x * u, &in[(size_t)y * w + x]);
+        return;
+    }
+    uint32_t bs = kind == 1 ? 8 : 16;
+    for (uint32_t by = 0; by < (h + 3) / 4; by++)
+        for (uint32_t bx = 0; bx < (w + 3) / 4; bx++) {
+            tx_px px[16];
+            for (int i = 0; i < 16; i++) {                  /* a level under 4 texels repeats its edge into the block */
+                uint32_t x = bx * 4 + (uint32_t)(i & 3), y = by * 4 + (uint32_t)(i >> 2);
+                px[i] = in[(size_t)(y < h ? y : h - 1) * w + (x < w ? x : w - 1)];
+            }
+            uint8_t *b = bits + (size_t)by * (uint32_t)pitch + (size_t)bx * bs;
+            if (kind == 1) { tx_color_block_enc(px, b, 1); continue; }
+            if (kind == 3) for (int i = 0; i < 8; i++) b[i] = (uint8_t)((px[2 * i].a + 8) / 17 | ((px[2 * i + 1].a + 8) / 17) << 4);
+            else tx_alpha5_enc(px, b);
+            tx_color_block_enc(px, b + 8, 0);
+        }
+}
+/* dst (dw x dh x dd) from src (sw x sh x sd): each texel the mean of the 2x2(x2) it covers, clamped at the edges. */
+static void tx_box(const tx_px *s, uint32_t sw, uint32_t sh, uint32_t sd, tx_px *d, uint32_t dw, uint32_t dh, uint32_t dd) {
+    for (uint32_t z = 0; z < dd; z++) for (uint32_t y = 0; y < dh; y++) for (uint32_t x = 0; x < dw; x++) {
+        uint32_t sum[4] = { 0, 0, 0, 0 }, n = 0;
+        for (uint32_t k = 0; k < (sd > 1 ? 2u : 1u); k++) for (uint32_t j = 0; j < (sh > 1 ? 2u : 1u); j++) for (uint32_t i = 0; i < (sw > 1 ? 2u : 1u); i++) {
+            uint32_t sx = 2 * x + i, sy = 2 * y + j, sz = 2 * z + k;
+            if (sx >= sw) sx = sw - 1;
+            if (sy >= sh) sy = sh - 1;
+            if (sz >= sd) sz = sd - 1;
+            const tx_px *p = &s[((size_t)sz * sh + sy) * sw + sx];
+            sum[0] += p->r; sum[1] += p->g; sum[2] += p->b; sum[3] += p->a; n++;
+        }
+        tx_px *o = &d[((size_t)z * dh + y) * dw + x];
+        o->r = (uint8_t)((sum[0] + n / 2) / n); o->g = (uint8_t)((sum[1] + n / 2) / n); o->b = (uint8_t)((sum[2] + n / 2) / n); o->a = (uint8_t)((sum[3] + n / 2) / n);
+    }
+}
+
+/* Lock one level (of one face) and return its pitch and bits; rtype 3 texture, 4 volume, 5 cube. */
+static const uint8_t *tx_lock_level(CPU *c, uint64_t tex, int rtype, uint32_t face, uint32_t level, uint64_t lr, int readonly,
+                                    int32_t *pitch, int32_t *slice) {
+    uint64_t a[5]; int n;
+    uint32_t flags = readonly ? 0x10u : 0u;                 /* D3DLOCK_READONLY */
+    if (rtype == 5) { a[0] = face; a[1] = level; a[2] = lr; a[3] = 0; a[4] = flags; n = 5; }
+    else { a[0] = level; a[1] = lr; a[2] = 0; a[3] = flags; n = 4; }
+    if (tx_com(c, tex, 19, a, n) != DX_OK) return NULL;     /* LockRect, LockBox */
+    const uint8_t *l = (const uint8_t *)void_guest64_mapped(lr, 24);
+    if (!l) return NULL;
+    *pitch = *(const int32_t *)l;
+    *slice = rtype == 4 ? *(const int32_t *)(l + 4) : 0;
+    return (const uint8_t *)(uintptr_t)*(const uint64_t *)(l + 8);   /* pBits, a guest address */
+}
+static void tx_unlock_level(CPU *c, uint64_t tex, int rtype, uint32_t face, uint32_t level) {
+    uint64_t a[2] = { rtype == 5 ? face : level, level };
+    tx_com(c, tex, 20, a, rtype == 5 ? 2 : 1);
+}
+
+static void d_FilterTexture(CPU *c) {
+    uint64_t tex = A0(c);
+    uint32_t src_level = (uint32_t)A2(c), filter = (uint32_t)A3(c);
+    if (!tex) { c->rax = 0x8876086Cu; return; }             /* D3DERR_INVALIDCALL */
+    if (src_level == TX_DEFAULT) src_level = 0;
+    if ((filter & 0xFFFFu) == 1) { c->rax = DX_OK; return; }   /* D3DX_FILTER_NONE */
+    int rtype = (int)(uint32_t)tx_com(c, tex, 10, NULL, 0);      /* GetType */
+    uint32_t levels = (uint32_t)tx_com(c, tex, 13, NULL, 0);     /* GetLevelCount */
+    if ((rtype != 3 && rtype != 4 && rtype != 5) || src_level >= levels) { c->rax = 0x8876086Cu; return; }
+    uint64_t scratch = void_heap64_alloc(128, 1);
+    const uint32_t *desc = scratch ? (const uint32_t *)void_guest64_mapped(scratch, 64) : NULL;
+    if (!desc) { c->rax = DX_E_OUTOFMEMORY; return; }
+    uint32_t dims[16][3], format = 0;                       /* each level's width, height, depth */
+    for (uint32_t l = 0; l < levels && l < 16; l++) {
+        uint64_t a[2] = { l, scratch };
+        tx_com(c, tex, 17, a, 2);                           /* GetLevelDesc: D3DSURFACE_DESC, or D3DVOLUME_DESC */
+        format = desc[0];
+        if (rtype == 4) { dims[l][0] = desc[4]; dims[l][1] = desc[5]; dims[l][2] = desc[6]; }
+        else { dims[l][0] = desc[6]; dims[l][1] = desc[7]; dims[l][2] = 1; }
+    }
+    static int logged;
+    if (!tx_dxt_kind(format) && !tx_plain_unit(format)) {
+        if (logged++ < 20) fprintf(stderr, "[d3dx] FilterTexture: format %u is not filtered\n", format);
+        void_heap64_free(scratch);
+        c->rax = DX_OK;
+        return;
+    }
+    if (rtype == 4 && tx_dxt_kind(format)) {                /* compressed volumes would need per-slice blocks */
+        if (logged++ < 20) fprintf(stderr, "[d3dx] FilterTexture: compressed volume format %u is not filtered\n", format);
+        void_heap64_free(scratch);
+        c->rax = DX_OK;
+        return;
+    }
+    uint32_t hr = DX_OK;
+    for (uint32_t face = 0; face < (rtype == 5 ? 6u : 1u) && hr == DX_OK; face++) {
+        tx_px *cur = NULL;
+        uint32_t cw = 0, ch = 0, cd = 0;
+        for (uint32_t l = src_level; l < levels && l < 16; l++) {
+            uint32_t w = dims[l][0] ? dims[l][0] : 1, h = dims[l][1] ? dims[l][1] : 1, d = dims[l][2] ? dims[l][2] : 1;
+            int32_t pitch = 0, slice = 0;
+            if (l == src_level) {                           /* read the source level */
+                const uint8_t *bits = tx_lock_level(c, tex, rtype, face, l, scratch + 64, 1, &pitch, &slice);
+                cur = bits ? (tx_px *)malloc((size_t)w * h * d * sizeof *cur) : NULL;
+                if (!cur) {
+                    if (bits) tx_unlock_level(c, tex, rtype, face, l);
+                    if (logged++ < 20) fprintf(stderr, "[d3dx] FilterTexture: level %u of a %ux%u texture (format %u) cannot be read\n", l, w, h, format);
+                    break;
+                }
+                const uint8_t *mapped = (const uint8_t *)void_guest64_mapped((uint64_t)(uintptr_t)bits, (uint64_t)(slice ? (uint32_t)slice * d : (uint32_t)pitch * tx_rows(format, h)));
+                for (uint32_t z = 0; mapped && z < d; z++)
+                    tx_level_read(format, mapped + (size_t)z * (uint32_t)slice, pitch, w, h, cur + (size_t)z * w * h);
+                tx_unlock_level(c, tex, rtype, face, l);
+                cw = w; ch = h; cd = d;
+                continue;
+            }
+            tx_px *next = (tx_px *)malloc((size_t)w * h * d * sizeof *next);
+            if (!next) { hr = DX_E_OUTOFMEMORY; break; }
+            tx_box(cur, cw, ch, cd, next, w, h, d);
+            free(cur); cur = next; cw = w; ch = h; cd = d;
+            uint8_t *bits = (uint8_t *)tx_lock_level(c, tex, rtype, face, l, scratch + 64, 0, &pitch, &slice);
+            uint8_t *mapped = bits ? (uint8_t *)void_guest64_mapped((uint64_t)(uintptr_t)bits, (uint64_t)(slice ? (uint32_t)slice * d : (uint32_t)pitch * tx_rows(format, h))) : NULL;
+            if (!mapped) {
+                if (bits) tx_unlock_level(c, tex, rtype, face, l);
+                if (logged++ < 20) fprintf(stderr, "[d3dx] FilterTexture: level %u of a %ux%u texture (format %u) cannot be written\n", l, w, h, format);
+                break;
+            }
+            for (uint32_t z = 0; z < d; z++) tx_level_write(format, mapped + (size_t)z * (uint32_t)slice, pitch, w, h, cur + (size_t)z * w * h);
+            tx_unlock_level(c, tex, rtype, face, l);
+        }
+        free(cur);
+    }
+    void_heap64_free(scratch);
+    c->rax = hr;
+}
 
 /* D3DXLoadSurfaceFromSurface(dst, dstPalette, dstRect, src, srcPalette, srcRect, filter, colorKey): copies a rectangle
  * between surfaces, scaling with nearest sampling. Same-format surfaces and the 32-bit ARGB/XRGB pair are copied here;
