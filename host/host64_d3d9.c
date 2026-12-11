@@ -356,7 +356,9 @@ static void knobs_magenta(void *device) {
 
 /* knob "vbdump" (with "force N M ..."): the first draws of each listed vertex format after the word appears print
  * their arguments, the first indices, and those vertices' positions with the clip coordinates c0-c3 make of them:
- * for telling bad mesh data from a bad transform. */
+ * for telling bad mesh data from a bad transform. Each vertex is also printed whole (every word as float and hex), then
+ * the textures bound per stage (format, size, levels), the blend and alpha-test states, and level 0 of each managed
+ * texture on stages 9-12 is written once per level, raw, next to the knobs file (tex-<guest>-L<level>-<format>-<w>x<h>-p<pitch>.bin). */
 static float g_vs_c0[16];
 static int g_vbdumped[KNOB_DECLS];
 static void *obj_native(uint64_t guest, unsigned *kind) {
@@ -469,6 +471,27 @@ static void knobs_vbdump(void *device, unsigned slot, const uint64_t *a) {
                 float cl[4];
                 for (int r = 0; r < 4; r++) cl[r] = g_vs_c0[r*4] * v[0] + g_vs_c0[r*4+1] * v[1] + g_vs_c0[r*4+2] * v[2] + g_vs_c0[r*4+3];
                 fprintf(stderr, "[d3d9]   v%u = %g %g %g  clip %g %g %g %g\n", idx[k], v[0], v[1], v[2], cl[0], cl[1], cl[2], cl[3]);
+                uint32_t words = stride / 4 < 24 ? stride / 4 : 24;            /* the whole vertex, each word as float and hex */
+                const uint32_t *w = (const uint32_t *)void_guest64_mapped(m[5] + voff + (vbase + idx[k]) * (uint64_t)stride, words * 4);
+                char line[24 * 24]; size_t n = 0;
+                for (uint32_t q = 0; w && q < words && n < sizeof line; q++) {
+                    float f; memcpy(&f, &w[q], 4);
+                    n += (size_t)snprintf(line + n, sizeof line - n, " %u:%g/%08x", q * 4, f, w[q]);
+                }
+                if (w) fprintf(stderr, "[d3d9]     words%s\n", line);
+            }
+            if (slot == 82 && stride >= 40) {                                   /* every vertex the draw spans: words 7-9 */
+                uint32_t first = (uint32_t)a[2], count = (uint32_t)a[3] < 64 ? (uint32_t)a[3] : 64;
+                for (uint32_t k = 0; k < count; k += 4) {
+                    char line[400]; size_t n = 0;
+                    for (uint32_t q = k; q < k + 4 && q < count; q++) {
+                        const uint32_t *w = (const uint32_t *)void_guest64_mapped(m[5] + voff + (vbase + first + q) * (uint64_t)stride, 40);
+                        if (!w) break;
+                        float u, v; memcpy(&u, &w[8], 4); memcpy(&v, &w[9], 4);
+                        n += (size_t)snprintf(line + n, sizeof line - n, "  %u:(%.4f %.4f) c1 %08x", first + q, u, v, w[7]);
+                    }
+                    fprintf(stderr, "[d3d9]     uv%s\n", line);
+                }
             }
             uint64_t ua[1] = { 0 };
             void_dxvk64_native_call(vk, vn, 12, ua);
@@ -476,6 +499,69 @@ static void knobs_vbdump(void *device, unsigned slot, const uint64_t *a) {
     }
     if (vn) void_dxvk64_native_release(vn);
     if (in) void_dxvk64_native_release(in);
+    for (uint32_t stage = 0; stage < 16; stage++) {                        /* the textures the draw samples */
+        m[6] = 0;
+        uint64_t ta[2] = { stage, scratch + 48 };                            /* GetTexture(stage, &tex) */
+        if (void_dxvk64_native_call(KIND_DEVICE, device, 64, ta) != 0 || !m[6]) continue;
+        unsigned tk = 0;
+        void *tn = obj_native(m[6], &tk);
+        if (!tn) continue;
+        uint64_t none[1] = { 0 };
+        uint32_t levels = (uint32_t)void_dxvk64_native_call(tk, tn, 13, none);           /* GetLevelCount */
+        uint64_t da[2] = { 0, scratch + 64 };                                            /* GetLevelDesc(0, &desc) */
+        const uint32_t *d = (const uint32_t *)(m + 8);
+        memset(m + 8, 0, 32);
+        void_dxvk64_native_call(tk, tn, 17, da);
+        uint32_t lod = (uint32_t)void_dxvk64_native_call(tk, tn, 12, none);              /* GetLOD */
+        uint32_t ss[13] = { 0 };
+        for (uint32_t q = 1; q <= 12; q++) {                                             /* GetSamplerState(stage, q, &v) */
+            m[7] = 0;
+            uint64_t sa2[3] = { stage, q, scratch + 56 };
+            void_dxvk64_native_call(KIND_DEVICE, device, 68, sa2);
+            ss[q] = (uint32_t)m[7];
+        }
+        fprintf(stderr, "[d3d9]   stage %u texture %llx: format %u usage %x pool %u %ux%u, %u levels, lod %u; address %u %u, "
+                "mag %u min %u mip %u, lodbias %08x maxmip %u aniso %u srgb %u\n", stage,
+                (unsigned long long)m[6], d[0], d[2], d[3], d[6], d[7], levels, lod, ss[1], ss[2], ss[5], ss[6], ss[7], ss[8], ss[9],
+                ss[10], ss[11]);
+        /* stage 9..12 of a managed texture: level 0 written once next to the knobs file, raw (tex-<guest>.bin) */
+        static uint64_t dumped[64]; static int ndumped;
+        int seen = 0;
+        for (int q = 0; q < ndumped; q++) seen |= dumped[q] == m[6];
+        uint32_t fmt = d[0], tw = d[6], th = d[7];
+        if (stage >= 9 && stage <= 12 && d[3] == 1 && !seen && ndumped < 64) {
+            dumped[ndumped++] = m[6];
+            for (uint32_t lv = 0; lv < levels && lv < 16; lv++) {           /* every level, one file each */
+                uint32_t lw = tw >> lv ? tw >> lv : 1, lh = th >> lv ? th >> lv : 1;
+                uint64_t la[4] = { lv, scratch + 96, 0, 0x10 };             /* LockRect(level, &lr, NULL, READONLY) */
+                if (void_dxvk64_native_call(tk, tn, 19, la) != 0) continue;
+                int32_t pitch = *(const int32_t *)(m + 12);
+                uint32_t rows = fmt > 0xFFFFu ? (lh + 3) / 4 : lh;          /* FourCC formats here are 4x4 blocks */
+                const uint8_t *bits = pitch > 0 ? (const uint8_t *)void_guest64_mapped(m[13], (uint64_t)pitch * rows) : NULL;
+                const char *knobs = getenv("HOST64_D3D_KNOBS"), *slash = knobs ? strrchr(knobs, '/') : NULL;
+                char path[512];
+                snprintf(path, sizeof path, "%.*s/tex-%llx-L%u-%u-%ux%u-p%d.bin", slash ? (int)(slash - knobs) : 1, slash ? knobs : ".",
+                         (unsigned long long)m[6], lv, fmt, lw, lh, pitch);
+                FILE *f = bits ? fopen(path, "wb") : NULL;
+                if (f) { fwrite(bits, 1, (size_t)pitch * rows, f); fclose(f); fprintf(stderr, "[d3d9]   dumped %s\n", path); }
+                uint64_t ua[1] = { lv };
+                void_dxvk64_native_call(tk, tn, 20, ua);
+            }
+        }
+        void_dxvk64_native_release(tn);
+    }
+    {                                                                       /* blend, alpha test, colour write */
+        static const uint32_t rs[] = { 27, 19, 20, 171, 206, 207, 208, 15, 24, 25, 14, 168, 7 };
+        static const char *rn[] = { "blend", "src", "dst", "op", "sepalpha", "srcA", "dstA", "atest", "aref", "afunc", "zwrite", "cwrite", "z" };
+        char line[256]; size_t n = 0;
+        for (size_t q = 0; q < sizeof rs / sizeof *rs; q++) {
+            m[7] = 0;
+            uint64_t ga[2] = { rs[q], scratch + 56 };                       /* GetRenderState(state, &value) */
+            void_dxvk64_native_call(KIND_DEVICE, device, 58, ga);
+            n += (size_t)snprintf(line + n, sizeof line - n, " %s=%u", rn[q], (uint32_t)m[7]);
+        }
+        fprintf(stderr, "[d3d9]   states%s\n", line);
+    }
     void_heap64_free(scratch);
 }
 
@@ -573,6 +659,31 @@ static void knobs_pixscissor_restore(void) {
     g_scissor_device = NULL;
 }
 
+/* knob "texps" / "texpsa" (with "force N M ..."): those draws run a ps_2_0 shader that writes what sampler s9 returns
+ * at t0: its colour, or its alpha as grey. With "noblend" the screen shows the texture exactly as the GPU samples it,
+ * for telling bad texture data from a bad blend or colour. The game's pixel shader comes back after each draw. */
+static uint64_t g_texps[2];
+static void knobs_texps(void *device, int alpha) {
+    if (!g_texps[alpha]) {
+        const uint32_t code[] = { 0xFFFF0200u, 0x0200001Fu, 0x80000000u, 0xB0030000u,          /* ps_2_0; dcl t0.xy */
+                                  0x0200001Fu, 0x90000000u, 0xA00F0809u,                        /* dcl_2d s9 */
+                                  0x03000042u, 0x800F0000u, 0xB0E40000u, 0xA0E40809u,           /* texld r0, t0, s9 */
+                                  0x02000001u, 0x800F0800u, alpha ? 0x80FF0000u : 0x80E40000u, /* mov oC0, r0 (.wwww) */
+                                  0x0000FFFFu };
+        uint64_t buf = void_heap64_alloc(sizeof code + 8, 1);
+        uint8_t *m = buf ? (uint8_t *)void_guest64_mapped(buf, sizeof code + 8) : NULL;
+        if (!m) return;
+        memcpy(m, code, sizeof code);
+        uint64_t av[2] = { buf, buf + sizeof code };
+        if (void_dxvk64_native_call(KIND_DEVICE, device, 106, av) == 0) memcpy(&g_texps[alpha], m + sizeof code, 8);
+        fprintf(stderr, "[d3d9] texture pixel shader (%s) 0x%llx\n", alpha ? "alpha" : "colour", (unsigned long long)g_texps[alpha]);
+        if (!g_texps[alpha]) return;
+    }
+    uint64_t av[1] = { g_texps[alpha] };
+    void_dxvk64_native_call(KIND_DEVICE, device, 107, av);
+    g_magenta_device = device;                                    /* the game's shader is put back as after magenta */
+}
+
 /* knob "force N M ..." with any of noz, noalphatest, noblend, nocull, nostencil, noscissor, colorwrite: those render
  * states are set off (colour writes on) right before each draw of the listed vertex formats, and left so. */
 static void knobs_force(void *device, unsigned slot, const uint64_t *args) {
@@ -585,6 +696,8 @@ static void knobs_force(void *device, unsigned slot, const uint64_t *args) {
     for (size_t i = 0; i < sizeof k / sizeof *k; i++)
         if (knob(k[i].word)) { uint64_t av[2] = { k[i].state, k[i].value }; void_dxvk64_native_call(KIND_DEVICE, device, 57, av); }
     if (knob("magenta")) knobs_magenta(device);
+    else if (knob("texpsa")) knobs_texps(device, 1);
+    else if (knob("texps")) knobs_texps(device, 0);
     if (knob("vsdump")) knobs_vsdump(device);
     if (knob("pixscissor")) knobs_pixscissor(device);
     if (knob("vbdump")) knobs_vbdump(device, slot, args);
