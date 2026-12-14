@@ -34,6 +34,10 @@ struct void_thread {
     void_object *object;
     uint32_t start, param;
     uint32_t exit_code;
+    /* Timing for GetThreadTimes: creation and exit in FILETIME units; the CPU times are the kernel's
+     * user and system time for the thread's kernel TID, read from /proc when the thread exits. */
+    uint64_t created_100ns, exited_100ns, user_100ns, kernel_100ns;
+    pid_t ktid;
     uint32_t affinity_mask, virtual_cpu;
     int suspended;
     int guest_owned;                 /* created by CreateThread */
@@ -343,6 +347,7 @@ static void_thread *thread_new(uint32_t guest_stack)
 {
     void_thread *t = (void_thread *)calloc(1, sizeof *t);
     if (!t) void_fatal("thread allocation failed");
+    t->created_100ns = void_now_100ns();
     if (!guest_stack) guest_stack = GUEST_STACK_DEFAULT;
     guest_stack = (guest_stack + 0xFFFFu) & ~0xFFFFu;
     uint32_t lo = void_vm_alloc(0, guest_stack, 0x3000u, 0x04u);
@@ -402,6 +407,7 @@ void_thread *void_thread_self(void)
         t_self->object = void_object_new(VOID_OBJ_THREAD, 0);
         t_self->object->data = t_self;
         t_self->pt = pthread_self();
+        t_self->ktid = (pid_t)syscall(SYS_gettid);
         pin_guest_thread();
     }
     return t_self;
@@ -1387,10 +1393,38 @@ int void_native_worker_affinity_apply(void)
     return result;
 }
 
+/* utime and stime of one kernel thread in 100 ns units. Linux splits the thread's CPU time between user and
+ * system mode; /proc reports both in clock ticks (usually 10 ms). Fields 14 and 15 of stat, counted after the
+ * closing parenthesis of the command name. */
+static int thread_cpu_times(pid_t tid, uint64_t *user, uint64_t *kernel)
+{
+    char path[64], text[1024], *save = NULL, *token;
+    long hz = sysconf(_SC_CLK_TCK);
+    if (tid <= 0 || hz <= 0) return 0;
+    snprintf(path, sizeof path, "/proc/self/task/%d/stat", (int)tid);
+    FILE *f = fopen(path, "r");
+    if (!f) return 0;
+    size_t n = fread(text, 1, sizeof text - 1, f);
+    fclose(f);
+    text[n] = 0;
+    char *after = strrchr(text, ')');
+    if (!after) return 0;
+    unsigned long long utime = 0, stime = 0;
+    int field = 0;
+    for (token = strtok_r(after + 1, " ", &save); token; token = strtok_r(NULL, " ", &save), ++field) {
+        if (field == 11) utime = strtoull(token, NULL, 10);
+        else if (field == 12) { stime = strtoull(token, NULL, 10); break; }
+    }
+    *user = utime * 10000000ull / (unsigned long long)hz;
+    *kernel = stime * 10000000ull / (unsigned long long)hz;
+    return 1;
+}
+
 static void *thread_main(void *arg)
 {
     void_thread *t = (void_thread *)arg;
     t_self = t;
+    t->ktid = (pid_t)syscall(SYS_gettid);
     pin_guest_thread();
     if (t->suspended) {
         pthread_mutex_lock(&wait_lock);
@@ -1412,6 +1446,8 @@ static void *thread_main(void *arg)
     tls_thread_callbacks(3);                /* DLL_THREAD_DETACH, including ExitThread */
     VLOG("[void] guest thread %u exits with %u", t->id, t->exit_code);
     void_machine_leave();
+    thread_cpu_times(t->ktid, &t->user_100ns, &t->kernel_100ns);
+    t->exited_100ns = void_now_100ns();
     pthread_mutex_lock(&wait_lock);
     t->object->signaled = 1;
     t->object->count = (int)t->exit_code;
@@ -1479,6 +1515,40 @@ WINAPI_EXPORT(K32, GetExitCodeThread, 2)
     void_object *o = void_handle_get(ARG(0), VOID_OBJ_THREAD);
     if (!o) { void_set_last_error(ERROR_INVALID_HANDLE_); return 0; }
     MEM32(ARG(1)) = o->signaled ? (uint32_t)o->count : 259u;   /* STILL_ACTIVE */
+    return 1;
+}
+
+/* GetThreadTimes: creation and exit times are FILETIMEs (exit is 0 while the thread runs); kernel and user are
+ * the thread's CPU time, in 100 ns units with the resolution of the kernel's clock tick. The current thread's
+ * pseudo handle (0xFFFFFFFE) is read live. */
+WINAPI_EXPORT(K32, GetThreadTimes, 5)
+{
+    uint32_t handle = ARG(0);
+    uint32_t out[4] = { ARG(1), ARG(2), ARG(3), ARG(4) };   /* creation, exit, kernel, user */
+    void_thread *t;
+    if (handle == 0xFFFFFFFEu) {
+        t = void_thread_self();
+    } else {
+        void_object *o = void_handle_get(handle, VOID_OBJ_THREAD);
+        if (!o || !o->data) { void_set_last_error(ERROR_INVALID_HANDLE_); return 0; }
+        t = (void_thread *)o->data;
+    }
+    for (int i = 0; i < 4; ++i) {
+        if (!out[i] || !void_vm_writable(out[i], 8)) { void_set_last_error(998); return 0; }
+    }
+    uint64_t exit_time = 0, user = 0, kernel = 0;
+    if (t->object && t->object->signaled) {
+        exit_time = t->exited_100ns;
+        user = t->user_100ns;
+        kernel = t->kernel_100ns;
+    } else {
+        thread_cpu_times(t->ktid, &user, &kernel);   /* 0 when the thread has not started yet */
+    }
+    uint64_t values[4] = { t->created_100ns, exit_time, kernel, user };
+    for (int i = 0; i < 4; ++i) {
+        MEM32(out[i]) = (uint32_t)values[i];
+        MEM32(out[i] + 4) = (uint32_t)(values[i] >> 32);
+    }
     return 1;
 }
 
