@@ -1836,10 +1836,9 @@ static void zip_gather(find_t *f, const char *norm_dir, const char *pattern, int
     zm_list(game_zip, folder, zip_child, &c);
 }
 
-static uint32_t find_first(int wide)
+static uint32_t find_first(int wide, uint32_t pattern_va, uint32_t out)
 {
-    char *pattern_path = wide ? void_wstr_utf8(ARG(0)) : void_astr_utf8(ARG(0));
-    uint32_t out = ARG(1);
+    char *pattern_path = wide ? void_wstr_utf8(pattern_va) : void_astr_utf8(pattern_va);
     if (!pattern_path) { void_set_last_error(ERROR_PATH_NOT_FOUND_); return WIN_INVALID_HANDLE; }
     if (!void_vm_writable(out, wide ? 592 : 320)) { free(pattern_path); void_set_last_error(ERROR_INVALID_PARAMETER_); return WIN_INVALID_HANDLE; }
     size_t input_length = strlen(pattern_path);
@@ -1888,8 +1887,26 @@ static uint32_t find_first(int wide)
     fill_find_data(&f->found[f->next++], out, wide);
     return void_handle_new(o);
 }
-WINAPI_EXPORT(K32, FindFirstFileA, 2) { return find_first(0); }
-WINAPI_EXPORT(K32, FindFirstFileW, 2) { return find_first(1); }
+WINAPI_EXPORT(K32, FindFirstFileA, 2) { return find_first(0, ARG(0), ARG(1)); }
+WINAPI_EXPORT(K32, FindFirstFileW, 2) { return find_first(1, ARG(0), ARG(1)); }
+
+/* The extended call inserts the info level before the output buffer: pattern, level, data, search
+ * operation, search filter and flags. Both accepted levels use the same WIN32_FIND_DATA layout; the
+ * filter is ignored by Windows for supported operations, and the advisory directory search needs no
+ * special listing. Values that are negative when read as int mean "default" to Windows. */
+static uint32_t find_first_ex(int wide)
+{
+    uint32_t info = ARG(1), search = ARG(3), flags = ARG(5);
+    if ((int32_t)info >= 2 || (flags & ~7u)) {
+        void_set_last_error(ERROR_INVALID_PARAMETER_);
+        return WIN_INVALID_HANDLE;
+    }
+    if (search == 2) { void_set_last_error(ERROR_NOT_SUPPORTED_); return WIN_INVALID_HANDLE; }
+    if ((int32_t)search >= 3) { void_set_last_error(ERROR_INVALID_PARAMETER_); return WIN_INVALID_HANDLE; }
+    return find_first(wide, ARG(0), ARG(2));
+}
+WINAPI_EXPORT(K32, FindFirstFileExA, 6) { return find_first_ex(0); }
+WINAPI_EXPORT(K32, FindFirstFileExW, 6) { return find_first_ex(1); }
 
 static uint32_t find_next(int wide)
 {
