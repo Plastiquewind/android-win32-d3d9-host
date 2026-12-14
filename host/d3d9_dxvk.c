@@ -3,8 +3,11 @@
 #include <errno.h>
 #include <time.h>
 #include "query_wait.inc"          /* android-port-native-libs: dxvk/ */
+#include "dxvk_query_stall.inc"
 
-typedef struct dxvk_object {void_com_object com;void *native;unsigned kind;struct dxvk_object *next;} dxvk_object;
+/* query_type, issue_flags, issue_ns: an IDirect3DQuery9's type and last Issue, for the stuck-query log. */
+typedef struct dxvk_object {void_com_object com;void *native;unsigned kind;struct dxvk_object *next;
+    uint32_t query_type,issue_flags;uint64_t issue_ns;} dxvk_object;
 #define DXVK_OBJECT_BUCKETS 1024u
 static dxvk_object *dxvk_objects[DXVK_OBJECT_BUCKETS];
 static unsigned dxvk_object_bucket(unsigned kind,void *native)
@@ -17,6 +20,7 @@ extern uint32_t void_dxvk_native_create9(uint32_t);
 extern uint32_t void_dxvk_native_addref(void *);
 extern uint32_t void_dxvk_native_release(void *);
 static uint32_t dxvk_guest_call(uint32_t,unsigned,unsigned,const uint32_t *);
+static uint64_t dxvk_now_ns(void){struct timespec t;clock_gettime(CLOCK_MONOTONIC,&t);return (uint64_t)t.tv_sec*1000000000u+(uint64_t)t.tv_nsec;}
 /* Direct3D runs outside the host lock (core.c skips the gate of DXVK:: methods): the render thread makes some
  * 15,000 calls a frame and waited ~11 ms a frame for that lock. The bridge's tables and DXVK (not created
  * MULTITHREADED) take this lock instead; host state (guest heap, COM table, postfx, frame hooks) still takes
@@ -193,6 +197,27 @@ static uint32_t dxvk_guest_call_locked(uint32_t guest,unsigned kind,unsigned slo
     /* Verified guest_methods.inc: Query9 kind 16/GetData slot 7. No native
      * query or guest output pointer remains live across the machine unlock. */
     if(kind==16u&&slot==7u)dxvk_query_wait(result,args[2]);
+    /* Verified guest_methods.inc: Device9 CreateQuery 118 (type, out query); Query9 Issue 6 (flags). */
+    if(kind==2u&&slot==118u&&!result&&args[1]&&void_vm_writable(args[1],4)&&MEM32(args[1])){
+        dxvk_object *query=void_com_host(MEM32(args[1]));
+        if(query&&query->kind==16u)query->query_type=args[0];
+    }
+    if(kind==16u&&slot==6u){object->issue_flags=args[0];object->issue_ns=dxvk_now_ns();}
+    /* A FLUSH poll DXVK has answered S_FALSE for too long (dxvk_query_stall.inc): log it, answer "done". */
+    if(kind==16u&&slot==7u){
+        static _Thread_local dxvk_query_stall stall;
+        static uint64_t limit_ns=~0ull;
+        if(limit_ns==~0ull)limit_ns=dxvk_query_stall_limit_ns(getenv("VOID_DXVK_QUERY_TIMEOUT_MS"));
+        uint32_t polls;uint64_t stuck_ns;
+        if(dxvk_query_stall_note(&stall,guest,result,args[2],object->issue_ns,dxvk_now_ns(),limit_ns,&polls,&stuck_ns)){
+            static unsigned said;
+            if(said++<64||stuck_ns>=limit_ns)void_log("[dxvk] query %08X type %u stuck: S_FALSE to %u FLUSH polls over %llu ms; last Issue %s "
+                "%llu ms ago; answered done (VOID_DXVK_QUERY_TIMEOUT_MS)",guest,object->query_type,polls,
+                (unsigned long long)(stuck_ns/1000000u),object->issue_flags==2u?"BEGIN":object->issue_flags==1u?"END":
+                object->issue_ns?"other":"never",(unsigned long long)(object->issue_ns?(dxvk_now_ns()-object->issue_ns)/1000000u:0u));
+            result=0x8876086Cu;   /* answered below as a query DXVK rejects */
+        }
+    }
     /* Games may ask GetData of queries DXVK holds unanswerable (begun, not ended, or never issued) and treat
      * D3DERR_INVALIDCALL as fatal (e.g. UE3's D3D9Query.cpp), where Windows drivers answer. Answer "done, visible": an
      * occlusion count that culls nothing, TRUE for an event query. */
