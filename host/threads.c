@@ -528,19 +528,19 @@ static pthread_mutex_t wait_lock = PTHREAD_MUTEX_INITIALIZER;
 static pthread_cond_t wait_cond = PTHREAD_COND_INITIALIZER;
 /* A wait on one object sleeps on that object's bucket, not on wait_cond: the game signals events some 20,000
  * times a second, and a broadcast on one condition variable woke every waiting thread of the process each time.
- * Waits on several objects (or with an extra condition) still use wait_cond; a signal wakes it only while such a
- * wait sleeps on an object of the signalled object's bucket. Message posts and thread resumes, which no object
- * stands for, wake wait_cond whatever sleeps on it. All of them go with wait_lock. */
-#define WAIT_BUCKETS 256u
+ * Waits on several objects (or with an extra condition) still use wait_cond; signals wake it while any such wait
+ * is in progress. Waking only the waits that sleep on an object of the signalled object's bucket was tried and
+ * taken back: on a Galaxy S23+ with Turnip, Arkham City then lost the results of two or three frames of occlusion
+ * queries every few thousand frames (a DXVK or driver race the changed thread timing brought out; see
+ * dxvk_query_stall.inc), while the old wakeups ran over 11,000 frames clean. All of them go with wait_lock. */
+#define WAIT_BUCKETS 64u
 static pthread_cond_t wait_bucket[WAIT_BUCKETS];
 static pthread_once_t wait_bucket_once = PTHREAD_ONCE_INIT;
 /* Sleepers per bucket, under wait_lock: bionic's broadcast is a futex system call even with nobody waiting, and
  * UE3 signals the rendering thread's event for every render command it queues. bucket_waiters counts the
- * single-object waits sleeping on the bucket's condition; bucket_wide_waiters counts, for each object of a wait on
- * wait_cond, that wait once in the object's bucket, so a SetEvent no longer wakes every WaitForMultipleObjects of
- * the process. */
+ * single-object waits sleeping on the bucket's condition. */
 static int bucket_waiters[WAIT_BUCKETS];
-static int bucket_wide_waiters[WAIT_BUCKETS];
+static int wide_waiters;   /* waits in progress on wait_cond, under wait_lock */
 static void wait_bucket_init(void) { for (unsigned i = 0; i < WAIT_BUCKETS; ++i) pthread_cond_init(&wait_bucket[i], NULL); }
 static unsigned object_bucket(void_object *o)
 {
@@ -554,7 +554,7 @@ static void object_wake(void_object *o)
     pthread_once(&wait_bucket_once, wait_bucket_init);
     unsigned bucket = object_bucket(o);
     if (bucket_waiters[bucket]) pthread_cond_broadcast(&wait_bucket[bucket]);
-    if (bucket_wide_waiters[bucket]) pthread_cond_broadcast(&wait_cond);
+    if (wide_waiters) pthread_cond_broadcast(&wait_cond);
 }
 static uint32_t handle_hint;
 
@@ -730,6 +730,7 @@ static uint32_t wait_core(int count, void_object **objects, int wait_all, uint32
     pthread_cond_t *cond = count == 1 && !extra ? object_cond(objects[0]) : &wait_cond;
     int *sleepers = cond == &wait_cond ? NULL : &bucket_waiters[object_bucket(objects[0])];
     pthread_mutex_lock(&wait_lock);
+    if (cond == &wait_cond) ++wide_waiters;
     uint32_t result = WAIT_TIMEOUT_;
     for (;;) {
         if (wait_all) {
@@ -753,17 +754,16 @@ static uint32_t wait_core(int count, void_object **objects, int wait_all, uint32
         if (!timeout) break;
         /* Counted while asleep only: a waker holds wait_lock, so it sees every sleeper it must wake. */
         if (sleepers) ++*sleepers;
-        else for (int i = 0; i < count; ++i) ++bucket_wide_waiters[object_bucket(objects[i])];
         int rc = timeout == INFINITE_ ? pthread_cond_wait(cond, &wait_lock)
                                       : pthread_cond_timedwait(cond, &wait_lock, &deadline);
         if (sleepers) --*sleepers;
-        else for (int i = 0; i < count; ++i) --bucket_wide_waiters[object_bucket(objects[i])];
         if (rc == ETIMEDOUT) {
             result = WAIT_TIMEOUT_;
             /* One last check: a signal may have raced the timeout. */
             timeout = 0;
         }
     }
+    if (cond == &wait_cond) --wide_waiters;
     pthread_mutex_unlock(&wait_lock);
     if (blocking) void_blocking_end();
     return result;

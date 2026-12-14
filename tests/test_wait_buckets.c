@@ -1,7 +1,7 @@
-/* Production waits (threads.c): a wait on several objects is counted in each object's bucket while it sleeps, so
- * a signal wakes wait_cond only when such a wait holds an object of the signalled one's bucket, and every waker it
- * needs still reaches it: SetEvent, ReleaseSemaphore, ReleaseMutex, a wait for all, a timeout, a message wait's
- * broadcast. Single-object waits never touch wait_cond.
+/* Production waits (threads.c): a wait on several objects (or with an extra condition) sleeps on wait_cond and is
+ * counted in wide_waiters while in progress; every signal wakes wait_cond then, so every waker it needs reaches it:
+ * SetEvent, ReleaseSemaphore, ReleaseMutex, a wait for all, a timeout, a message wait's broadcast. Single-object
+ * waits sleep on their object's bucket and never touch wait_cond.
  * Build: android-port-build's tools/build_host_test.py tests/test_wait_buckets.c --objects build/<task>/obj
  * --define RECOMP_THREADED --define RECOMP_PLAIN_STACK (the flags of the production objects it links with). */
 #define _GNU_SOURCE   /* as threads.c, which this includes after pthread.h */
@@ -27,10 +27,10 @@ static uint32_t api(const char *name, unsigned count, const uint32_t *args)
     assert(g_esp == before); return result;
 }
 static unsigned bucket_of(uint32_t handle) { return object_bucket(void_handle_get(handle, VOID_OBJ_NONE)); }
-static int wide(unsigned bucket)
+static int wide(void)
 {
     pthread_mutex_lock(&wait_lock);
-    int n = bucket_wide_waiters[bucket];
+    int n = wide_waiters;
     pthread_mutex_unlock(&wait_lock);
     return n;
 }
@@ -54,10 +54,10 @@ static void *waiter_main(void *arg)
 }
 static void start(waiter_t *w) { w->result = 0xDEAD; assert(!pthread_create(&w->thread, NULL, waiter_main, w)); }
 static void finish(waiter_t *w) { assert(!pthread_join(w->thread, NULL)); }
-/* Until the waiter sleeps counted in the bucket (a wait counts only while asleep). */
-static void until_wide(unsigned bucket, int n)
+/* Until the waiter's wait is in progress, and then a moment for it to fall asleep. */
+static void until_wide(int n)
 {
-    for (int i = 0; wide(bucket) != n; ++i) { assert(i < 5000); usleep(1000); }
+    for (int i = 0; wide() != n; ++i) { assert(i < 5000); usleep(1000); }
     usleep(2000);
 }
 static void until_narrow(unsigned bucket, int n)
@@ -91,69 +91,71 @@ int main(void)
     uint32_t a = make_event(b, 0); b[0] = bucket_of(a);
     uint32_t c = make_event(b, 1); b[1] = bucket_of(c);
     uint32_t other = make_event(b, 2); b[2] = bucket_of(other);
-    for (unsigned i = 0; i < WAIT_BUCKETS; ++i) assert(!wide(i));
+    assert(!wide());
 
-    /* Any of two events: both buckets count the wait, an unrelated SetEvent does not wake wait_cond. */
+    /* Any of two events: while the wait is in progress any SetEvent wakes wait_cond; an unrelated one leaves the
+     * wait asleep, one of its own ends it. */
     waiter_t w = { 2, 0, { a, c }, INFINITE_ };
     start(&w);
-    until_wide(b[0], 1); assert(wide(b[1]) == 1 && !wide(b[2]));
+    until_wide(1);
     unsigned before = broadcasts();
     assert(void_event_op(other, 1));
-    assert(broadcasts() == before);
+    assert(broadcasts() == before + 1);
+    usleep(2000); assert(w.result == 0xDEAD);
     assert(void_event_op(c, 1));
     finish(&w);
-    assert(w.result == WAIT_OBJECT_0_ + 1 && broadcasts() == before + 1);
-    assert(!wide(b[0]) && !wide(b[1]));
+    assert(w.result == WAIT_OBJECT_0_ + 1 && broadcasts() == before + 2);
+    assert(!wide());
     assert(void_event_op(other, 0));
 
     /* A wait for all is woken by each object and sleeps again, counted again, until all are set. */
     waiter_t all = { 2, 1, { a, c }, INFINITE_ };
     start(&all);
-    until_wide(b[1], 1);
+    until_wide(1);
     assert(void_event_op(a, 1));
-    until_wide(b[0], 1);
-    assert(all.result == 0xDEAD);
+    usleep(2000);
+    assert(all.result == 0xDEAD && wide() == 1);
     assert(void_event_op(c, 1));
     finish(&all);
-    assert(all.result == WAIT_OBJECT_0_ && !wide(b[0]) && !wide(b[1]));
+    assert(all.result == WAIT_OBJECT_0_ && !wide());
 
-    /* ReleaseSemaphore and ReleaseMutex reach a wide waiter through their object's bucket. */
+    /* ReleaseSemaphore and ReleaseMutex reach a wide waiter. */
     uint32_t sem_args[4] = {0, 0, 1, 0}, mutex_args[3] = {0, 1, 0};
     uint32_t sem = api("CreateSemaphoreA", 4, sem_args), mutex = api("CreateMutexA", 3, mutex_args);
     assert(sem && mutex);
     waiter_t s = { 2, 0, { a, sem }, INFINITE_ };
     start(&s);
-    until_wide(bucket_of(sem), 1);
+    until_wide(1);
     uint32_t release[3] = {sem, 1, 0};
     assert(api("ReleaseSemaphore", 3, release));
     finish(&s);
-    assert(s.result == WAIT_OBJECT_0_ + 1 && !wide(bucket_of(sem)));
+    assert(s.result == WAIT_OBJECT_0_ + 1 && !wide());
     waiter_t m = { 2, 0, { a, mutex }, INFINITE_ };
     start(&m);
-    until_wide(bucket_of(mutex), 1);
+    until_wide(1);
     assert(api("ReleaseMutex", 1, &mutex));
     finish(&m);
-    assert(m.result == WAIT_OBJECT_0_ + 1 && !wide(bucket_of(mutex)));
+    assert(m.result == WAIT_OBJECT_0_ + 1 && !wide());
 
     /* A timeout leaves no count behind. */
     waiter_t t = { 2, 0, { a, c }, 30 };
     start(&t); finish(&t);
-    assert(t.result == WAIT_TIMEOUT_ && !wide(b[0]) && !wide(b[1]));
+    assert(t.result == WAIT_TIMEOUT_ && !wide());
 
     /* A message wait (an extra condition) is woken by the broadcast of a post, not by its objects. */
     waiter_t msg = { 1, 0, { a }, INFINITE_, 0, 0, message_check };
     start(&msg);
-    until_wide(b[0], 1);
+    until_wide(1);
     __atomic_store_n(&message_ready, 1, __ATOMIC_RELEASE);
     void_wait_broadcast();
     finish(&msg);
-    assert(msg.result == WAIT_OBJECT_0_ + 1 && !wide(b[0]));
+    assert(msg.result == WAIT_OBJECT_0_ + 1 && !wide());
 
     /* A single-object wait sleeps on its bucket: its SetEvent does not wake wait_cond. */
     waiter_t one = { 1, 0, { c }, INFINITE_ };
     start(&one);
     until_narrow(b[1], 1);
-    assert(!wide(b[1]));
+    assert(!wide());
     before = broadcasts();
     assert(void_event_op(c, 1));
     finish(&one);
