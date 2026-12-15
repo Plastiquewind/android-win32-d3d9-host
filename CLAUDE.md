@@ -67,6 +67,11 @@ python -m unittest tests.test_dinput_overflow tests.test_render_thread_cores
     port you only test; leave a port with uncommitted work alone and say so. Changes to threads, locks, waits or
     GPU synchronisation also need long device runs (the devkit's `try-changes` skill).
   - Say in the commit message, and to the user, which ports were checked and which were not.
+- **Match the model to the change.** Load the devkit's `orchestrate` skill first. Design changes that every port's
+  behaviour rests on (threads and locks, the guest CPU model, lifter passes, rendering and GPU synchronisation, file
+  and settings formats) need an Opus session; say so when the session runs on a smaller model, and let the user
+  switch. A small, bounded fix with its test fits Sonnet or the devkit's `port-builder` subagent. Before a port moves
+  its pin to the change, have the `change-reviewer` subagent review the diff.
 - **Publishing is the maintainer's call.** Commit locally; pushing to the shared repository, tags and releases happen
   only on request.
 - Write documentation in plain English prose.
