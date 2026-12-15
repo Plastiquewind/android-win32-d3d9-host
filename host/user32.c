@@ -411,6 +411,18 @@ uint32_t void_send_message(uint32_t hwnd, uint32_t msg, uint32_t wparam, uint32_
 WINAPI_EXPORT(U32, SendMessageA, 4) { return send_message(ARG(0), ARG(1), ARG(2), ARG(3)); }
 WINAPI_EXPORT(U32, SendMessageW, 4) { return send_message(ARG(0), ARG(1), ARG(2), ARG(3)); }
 
+/* CallWindowProc: calls the given window procedure with the four arguments and returns its result; a null
+ * procedure returns 0. Last-error is left alone either way. Oracle: tests/call_window_proc_windows_oracle.py. */
+static uint32_t call_window_proc(void)
+{
+    uint32_t proc = ARG(0);
+    if (!proc) return 0;
+    uint32_t args[4] = { ARG(1), ARG(2), ARG(3), ARG(4) };
+    return void_call_guest(proc, 4, args, 1);
+}
+WINAPI_EXPORT(U32, CallWindowProcA, 5) { return call_window_proc(); }
+WINAPI_EXPORT(U32, CallWindowProcW, 5) { return call_window_proc(); }
+
 WINAPI_EXPORT(U32, DispatchMessageA, 1)
 {
     uint32_t m = ARG(0);
