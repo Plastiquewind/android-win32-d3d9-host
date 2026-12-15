@@ -660,6 +660,10 @@ WINAPI_EXPORT(DBG, MiniDumpWriteDump, 7)
 #define GDI "gdi32.dll"
 WINAPI_EXPORT(GDI, GetStockObject, 1) { return 0x00050000u + (ARG(0) & 0xFFu); }
 WINAPI_EXPORT(GDI, DeleteObject, 1) { return 1; }
+/* Solid brushes get distinct handles (never the stock-object range). The colour is not kept: nothing in the
+ * host draws with a brush yet, so the handle is all a caller can observe. */
+static uint32_t solid_brush_next = 0x00060001u;
+WINAPI_EXPORT(GDI, CreateSolidBrush, 1) { uint32_t h = solid_brush_next; solid_brush_next += 0x10u; return h; }
 WINAPI_EXPORT(GDI, SelectObject, 2) { return 0x00050010u; }
 WINAPI_EXPORT(GDI, SetBkColor, 2) { return 0xFFFFFFu; }
 WINAPI_EXPORT(GDI, SetTextColor, 2) { return 0; }
