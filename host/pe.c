@@ -47,7 +47,7 @@ static const lifted_spec lifted[] = {
 static const char *pseudo_names[] = {
     "kernel32.dll", "ntdll.dll", "kernelbase.dll", "user32.dll", "gdi32.dll", "advapi32.dll",
     "shell32.dll", "shlwapi.dll", "ole32.dll", "oleaut32.dll", "winmm.dll", "dbghelp.dll",
-    "d3d9.dll", "d3dx9_36.dll", "d3dx9_35.dll", "d3dx9_25.dll", "d3d10.dll", "d3dx10_35.dll", "dxgi.dll", "dinput8.dll", "dsound.dll", "physxloader.dll", "msacm32.dll",
+    "d3d9.dll", "d3dx9_36.dll", "d3dx9_35.dll", "d3dx9_25.dll", "d3d10.dll", "d3dx10_35.dll", "dxgi.dll", "dinput8.dll", "dsound.dll", "physxloader.dll", "cudart32_41_22.dll", "msacm32.dll",
     "ws2_32.dll", "wsock32.dll", "setupapi.dll", "iphlpapi.dll", "version.dll", "imm32.dll",
     "comctl32.dll", "comdlg32.dll", "uxtheme.dll", "dwmapi.dll", "xinput1_3.dll",
     "rpcrt4.dll", "wininet.dll", "oleacc.dll", "winspool.drv", "powrprof.dll", "openal32.dll",
