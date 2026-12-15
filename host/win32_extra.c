@@ -2,7 +2,7 @@
  * services the device does not have (console, clipboard, dialogs, hot keys, named pipes, the debug-help symbol
  * engine, Direct3D 10/11, CUDA interop): they report failure or do nothing, as on a machine without them. */
 #define _GNU_SOURCE
-#include "host.h"
+#include "com.h"
 #include <unistd.h>
 
 uint32_t void_vm_user_top(void);
@@ -212,8 +212,84 @@ WINAPI_EXPORT("dbghelp.dll", SymGetSymFromAddr64, 5) { return 0; }
 WINAPI_EXPORT("ws2_32.dll", WSASendDisconnect, 2) { return 0xFFFFFFFFu; }
 /* No Direct3D 10/11 here: the game keeps its Direct3D 9 renderer. */
 WINAPI_EXPORT("d3d11.dll", D3D11CreateDevice, 10) { return 0x80004005u; }
-WINAPI_EXPORT("dxgi.dll", CreateDXGIFactory, 2) { return 0x80004005u; }
 WINAPI_EXPORT("d3dx11_43.dll", D3DX11CheckVersion, 2) { return 0x80004005u; }
+
+/* DXGI factory: the oracle records S_OK for IID_IDXGIFactory1/IID_IUnknown,
+ * E_NOINTERFACE for other IIDs, E_POINTER for a null output, and a vtable that
+ * answers QueryInterface the same way. The factory has no adapters, which is a
+ * valid Windows answer on a machine without a DXGI adapter. */
+#define DXGI_S_OK 0u
+#define DXGI_E_NOINTERFACE 0x80004002u
+#define DXGI_E_POINTER 0x80004003u
+#define DXGI_E_NOTIMPL 0x80004001u
+#define DXGI_ERROR_NOT_FOUND 0x887A0002u
+
+static const uint8_t IID_IUnknown[16] = {0,0,0,0,0,0,0,0,0xC0,0,0,0,0,0,0,0x46};
+static const uint8_t IID_IDXGIFactory1[16] = {0x78,0xAE,0x0A,0x77,0x6F,0xF2,0xBA,0x4D,0xA8,0x29,0x25,0x3C,0x83,0xD1,0xB3,0x87};
+
+typedef struct { void_com_object com; int factory1; } dxgi_factory;
+static dxgi_factory g_dxgi_factories[2];
+
+static void dxgi_factory_destroy(void_com_object *object) { object->guest = 0; }
+
+static uint32_t dxgi_factory_supports(uint32_t riid, int factory1)
+{
+    return void_guid_equal(riid, IID_IUnknown) || (factory1 && void_guid_equal(riid, IID_IDXGIFactory1));
+}
+
+#define DXF ((dxgi_factory *)void_com_host(THIS_))
+COM_METHOD(dxf, QueryInterface, 3)
+{
+    uint32_t riid = ARG(1), out = ARG(2);
+    if (!out) return DXGI_E_POINTER;
+    MEM32(out) = 0;
+    if (!dxgi_factory_supports(riid, DXF->factory1)) return DXGI_E_NOINTERFACE;
+    void_com_addref(&DXF->com);
+    MEM32(out) = THIS_;
+    return DXGI_S_OK;
+}
+COM_METHOD(dxf, AddRef, 1) { return void_com_addref(&DXF->com); }
+COM_METHOD(dxf, Release, 1) { return void_com_release(&DXF->com); }
+COM_METHOD(dxf, SetPrivateData, 4) { (void)DXF; return DXGI_E_NOTIMPL; }
+COM_METHOD(dxf, SetPrivateDataInterface, 3) { (void)DXF; return DXGI_E_NOTIMPL; }
+COM_METHOD(dxf, GetPrivateData, 4) { if (ARG(2)) MEM32(ARG(2)) = 0; return DXGI_S_OK; }
+COM_METHOD(dxf, GetParent, 3) { if (ARG(2)) MEM32(ARG(2)) = 0; return DXGI_E_NOINTERFACE; }
+COM_METHOD(dxf, EnumAdapters, 3) { if (ARG(2)) MEM32(ARG(2)) = 0; return DXGI_ERROR_NOT_FOUND; }
+COM_METHOD(dxf, EnumAdapters1, 3) { if (ARG(2)) MEM32(ARG(2)) = 0; return DXGI_ERROR_NOT_FOUND; }
+COM_METHOD(dxf, MakeWindowAssociation, 3) { (void)DXF; return DXGI_S_OK; }
+COM_METHOD(dxf, GetWindowAssociation, 2) { if (ARG(1)) MEM32(ARG(1)) = 0; return DXGI_S_OK; }
+COM_METHOD(dxf, CreateSwapChain, 4) { if (ARG(3)) MEM32(ARG(3)) = 0; return DXGI_E_NOTIMPL; }
+COM_METHOD(dxf, CreateSoftwareAdapter, 3) { if (ARG(2)) MEM32(ARG(2)) = 0; return DXGI_E_NOTIMPL; }
+COM_METHOD(dxf, IsCurrent, 1) { (void)DXF; return 1; }
+
+static const void_fn dxf_methods[] = {
+    dxf_QueryInterface, dxf_AddRef, dxf_Release,
+    dxf_SetPrivateData, dxf_SetPrivateDataInterface, dxf_GetPrivateData, dxf_GetParent,
+    dxf_EnumAdapters, dxf_MakeWindowAssociation, dxf_GetWindowAssociation,
+    dxf_CreateSwapChain, dxf_CreateSoftwareAdapter,
+    dxf_EnumAdapters1, dxf_IsCurrent
+};
+static void_com_class dxf_class = { "dxgi_factory", 14, dxf_methods, 0 };
+
+static uint32_t dxgi_factory_create(uint32_t riid, uint32_t out, int factory1)
+{
+    if (!out) return DXGI_E_POINTER;
+    MEM32(out) = 0;
+    if (!dxgi_factory_supports(riid, factory1)) return DXGI_E_NOINTERFACE;
+    dxgi_factory *factory = &g_dxgi_factories[factory1 != 0];
+    if (!factory->com.guest) {
+        factory->com.destroy = dxgi_factory_destroy;
+        factory->factory1 = factory1;
+        void_com_wrap(&factory->com, &dxf_class, 0);
+    } else {
+        void_com_addref(&factory->com);
+    }
+    MEM32(out) = factory->com.guest;
+    return DXGI_S_OK;
+}
+
+WINAPI_EXPORT("dxgi.dll", CreateDXGIFactory, 2) { return dxgi_factory_create(ARG(0), ARG(1), 0); }
+WINAPI_EXPORT("dxgi.dll", CreateDXGIFactory1, 2) { return dxgi_factory_create(ARG(0), ARG(1), 1); }
 /* CUDA graphics interop of PhysX's GPU path, which never starts without nvcuda: CUDA_ERROR_UNKNOWN. */
 WINAPI_EXPORT("nvcuda.dll", cuGraphicsMapResources, 3) { return 999; }
 WINAPI_EXPORT("nvcuda.dll", cuGraphicsUnmapResources, 3) { return 999; }
