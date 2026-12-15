@@ -1348,3 +1348,42 @@ WINAPI_EXPORT(U32, LoadImageA, 6)
 }
 WINAPI_EXPORT(U32, InvalidateRect, 3) { return 1; }
 WINAPI_EXPORT(U32, ValidateRect, 2) { return 1; }
+
+/* ------------------------------------------------- device notifications */
+/* RegisterDeviceNotification succeeds with a distinct handle for any filter but a null one (ERROR_INVALID_PARAMETER;
+ * Windows accepts an undersized filter) and sets last-error 0. No device arrives or leaves on Android, so no
+ * WM_DEVICECHANGE is ever sent. UnregisterDeviceNotification accepts each live handle once; null and unknown handles
+ * fail with ERROR_INVALID_HANDLE. Oracle: tests/device_notification_windows_oracle.py. Both are gated (host lock). */
+#define DEVICE_NOTIFY_MAX 64
+static uint32_t device_notify_live[DEVICE_NOTIFY_MAX];
+static uint32_t device_notify_next = 0x00DE0010u;
+
+static uint32_t register_device_notification(void)
+{
+    if (!ARG(1)) { void_set_last_error(ERROR_INVALID_PARAMETER_); return 0; }
+    for (int i = 0; i < DEVICE_NOTIFY_MAX; ++i) {
+        if (!device_notify_live[i]) {
+            device_notify_live[i] = device_notify_next;
+            device_notify_next += 0x10u;
+            void_set_last_error(0);
+            return device_notify_live[i];
+        }
+    }
+    void_set_last_error(ERROR_NOT_ENOUGH_MEMORY_);
+    return 0;
+}
+WINAPI_EXPORT(U32, RegisterDeviceNotificationA, 3) { return register_device_notification(); }
+WINAPI_EXPORT(U32, RegisterDeviceNotificationW, 3) { return register_device_notification(); }
+WINAPI_EXPORT(U32, UnregisterDeviceNotification, 1)
+{
+    uint32_t handle = ARG(0);
+    for (int i = 0; handle && i < DEVICE_NOTIFY_MAX; ++i) {
+        if (device_notify_live[i] == handle) {
+            device_notify_live[i] = 0;
+            void_set_last_error(0);
+            return 1;
+        }
+    }
+    void_set_last_error(ERROR_INVALID_HANDLE_);
+    return 0;
+}
