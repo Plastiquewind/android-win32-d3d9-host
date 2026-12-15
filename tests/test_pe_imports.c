@@ -63,13 +63,12 @@ static void check_section_mapping(void)
     PUT32(0x1A0 + 20, 0x400);
     file[0x3FF] = 0x5A;
     file[0x400] = 0xA5;
-    char path[] = "/data/local/tmp/port-pe-map-XXXXXX";
-    int fd = mkstemp(path);
-    assert(fd >= 0 && write(fd, file, sizeof file) == sizeof file);
-    close(fd);
     void_module m = {0};
-    assert(map_image(&m, path, 0x00500000));
-    unlink(path);
+    /* map_image takes ownership of the image bytes and frees them. */
+    uint8_t *image = malloc(sizeof file);
+    assert(image);
+    memcpy(image, file, sizeof file);
+    assert(map_image(&m, "port-test-image", image, sizeof file, 0x00500000));
     assert(MEM8(0x005011FF) == 0x5A);
     assert(MEM8(0x00502000) == 0xA5);
     for (uint32_t i = 0x00502200; i < 0x00502800; ++i) assert(MEM8(i) == 0);
