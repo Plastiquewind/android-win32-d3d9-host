@@ -53,6 +53,20 @@ python -m unittest tests.test_dinput_overflow tests.test_render_thread_cores
   tools find the game repository two folders up or at `PORT_GAME_ROOT`. Test a change from a game repository that
   holds it (the android-port-template, or a real port), and keep game-repository changes out of the same commit: commit
   inside the submodule, then the game commits the new pin separately.
+- **Existing ports run on this code.** Every port pins this repository and picks up a change the next time it
+  moves its pin, usually without re-reading the diff. A change made for one port must not break the others:
+  - Keep the current behaviour by default. New behaviour is opted into from the game repository (a `port_game.h`
+    hook or macro, a `build.json` or `port.json` key), unless it is a plain bug fix that every port wants.
+  - Do not rename, remove or change the meaning of anything a game repository uses: hooks, macros, configuration
+    keys and their defaults, tool names and flags, file paths and formats, saved settings. When that cannot be
+    avoided, keep the old form working for a while, or write in the commit message exactly what each port must
+    change when it moves its pin.
+  - Check the change against every game repository on this machine that holds this one (the folders next to it
+    with `ext/android-win32-d3d9-host`), not only the one you work in: build it there and run its tests with that port's
+    `ext/android-win32-d3d9-host` checked out at your commit, then put its pin back. Do not commit, stash or switch branches in a
+    port you only test; leave a port with uncommitted work alone and say so. Changes to threads, locks, waits or
+    GPU synchronisation also need long device runs (the devkit's `try-changes` skill).
+  - Say in the commit message, and to the user, which ports were checked and which were not.
 - **Publishing is the maintainer's call.** Commit locally; pushing to the shared repository, tags and releases happen
   only on request.
 - Write documentation in plain English prose.
