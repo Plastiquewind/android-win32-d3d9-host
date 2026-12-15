@@ -2229,13 +2229,33 @@ static unsigned char *read_game_file(const char *windows_path, size_t *size)
     return data;
 }
 
-/* Replaces the value of the first line "key=" of a UTF-16 text (unit 0 is the BOM); 0 if absent. */
+/* Replaces the value of the first line "key=" of a UTF-16 text (unit 0 is the BOM); 0 if absent. A key written
+ * "[Section]key" is looked for only between the line "[Section]" and the next line that starts a section, for a
+ * key that several sections of one file share. */
 static int replace_value(uint16_t **text, size_t *units, const char *key, const char *value_utf8)
 {
-    const size_t keylen = strlen(key);
     uint16_t *t = *text;
+    size_t from = 1, to = *units;
+    if (key[0] == '[') {
+        const char *close = strchr(key, ']');
+        if (!close) return 0;
+        const size_t seclen = (size_t)(close - key) + 1;
+        size_t start = 0;
+        for (size_t u = 1; u + seclen <= *units && !start; ++u) {
+            if (u != 1 && t[u - 1] != '\n') continue;
+            size_t k = 0;
+            while (k < seclen && t[u + k] == (uint16_t)(unsigned char)key[k]) ++k;
+            if (k == seclen && (u + k == *units || t[u + k] == '\r' || t[u + k] == '\n')) start = u + seclen;
+        }
+        if (!start) return 0;
+        from = start;
+        for (size_t u = start; u < *units; ++u)
+            if (t[u - 1] == '\n' && t[u] == '[') { to = u; break; }
+        key = close + 1;
+    }
+    const size_t keylen = strlen(key);
     size_t at = 0;
-    for (size_t u = 1; u + keylen < *units && !at; ++u) {
+    for (size_t u = from; u + keylen < to && !at; ++u) {
         if (u != 1 && t[u - 1] != '\n') continue;
         size_t k = 0;
         while (k < keylen && t[u + k] == (uint16_t)(unsigned char)key[k]) ++k;
