@@ -524,6 +524,12 @@ WINAPI_EXPORT(WINMM, timeGetTime, 0) { return void_tick_ms(); }
 WINAPI_EXPORT(WINMM, timeBeginPeriod, 1) { return 0; }
 WINAPI_EXPORT(WINMM, timeEndPeriod, 1) { return 0; }
 
+/* The waveform API has no devices here, as on a PC without a sound card: audio goes through DirectSound.
+ * Engines that count the devices (to notice a device change, or to pick an output) then take another path;
+ * the other wave functions stay unimplemented, since without a device Windows would not reach them. */
+WINAPI_EXPORT(WINMM, waveOutGetNumDevs, 0) { return 0; }
+WINAPI_EXPORT(WINMM, waveInGetNumDevs, 0) { return 0; }
+
 typedef struct {
     uint32_t id, delay, callback, user, flags;
     volatile int active;
