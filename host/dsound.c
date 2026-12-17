@@ -646,7 +646,6 @@ static const void_fn dsound_methods[] = {
 };
 static void_com_class dsound_class = { "IDirectSound8", 12, dsound_methods, 0 };
 
-/* dsound.dll ordinal 11: DirectSoundCreate8(guid, ppDS8, outer). */
 /* PORT_DSOUND_ENDPOINT (port_game.h): 1 lists one playback device with a GUID after the primary entry, as Windows
  * does on a PC with a sound card, and GetDeviceID resolves the default playback IDs to that GUID. Engines that skip
  * the primary entry's NULL GUID when they count devices find none without it, and play no sound. Off by default:
@@ -658,6 +657,7 @@ static void_com_class dsound_class = { "IDirectSound8", 12, dsound_methods, 0 };
 static const uint8_t ds_endpoint_guid[16] = {0x2E, 0x9C, 0x3A, 0x6F, 0x1D, 0x4B, 0x8A, 0x4E,
                                              0x9C, 0x57, 0x2D, 0x0B, 0x8E, 0x1F, 0x4A, 0x63};
 
+/* dsound.dll ordinal 11: DirectSoundCreate8(guid, ppDS8, outer). */
 static uint32_t ds_create(uint32_t outer, uint32_t out)
 {
     if (!out || !void_vm_writable(out, 4)) return DSERR_INVALIDPARAM;
