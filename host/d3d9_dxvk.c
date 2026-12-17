@@ -162,6 +162,16 @@ static unsigned dxvk_modes(uint32_t *w,uint32_t *h)
 }
 static uint32_t dxvk_guest_call_locked(uint32_t guest,unsigned kind,unsigned slot,const uint32_t *args,int *gate)
 {
+    /* Present(src, dst, hDestWindowOverride, dirty): the native side has the Android surface, so a guest
+     * window handle means nothing here and the bridge refuses an override. The 64-bit host already drops
+     * it; do the same here instead of failing the call. */
+    uint32_t present_args[5];
+    if((kind==2u&&slot==17u)||(kind==17u&&slot==3u)){
+        unsigned n=kind==2u?4u:5u;
+        for(unsigned i=0;i<n;++i)present_args[i]=args[i];
+        present_args[2]=0;
+        args=present_args;
+    }
     if(kind==1u&&(slot==6u||slot==7u)){
         dxvk_object *d3d=void_com_host(guest);
         uint32_t native_count=void_dxvk_native_call(1u,d3d->native,6u,args);
