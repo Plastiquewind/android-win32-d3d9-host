@@ -92,6 +92,14 @@ uint32_t void_window_thread(uint32_t hwnd)
     return win ? win->thread : 0;
 }
 
+/* Where a window's client area starts on the screen (windows here are borderless: the window's own origin). */
+void void_window_origin(uint32_t hwnd, int *x, int *y)
+{
+    window_t *win = find_window(hwnd ? hwnd : focus_window ? focus_window : main_window);
+    *x = win && win->show_state != 2 ? win->x : 0;
+    *y = win && win->show_state != 2 ? win->y : 0;
+}
+
 void void_window_client_size(uint32_t hwnd, int *w, int *h)
 {
     window_t *win = find_window(hwnd ? hwnd : main_window);

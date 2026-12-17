@@ -1,5 +1,6 @@
 /* x86 COM/guest memory boundary for native ARM64 DXVK. */
 #include "com.h"
+#include "input.h"
 #include <errno.h>
 #include <time.h>
 #include "query_wait.inc"          /* android-port-native-libs: dxvk/ */
@@ -213,6 +214,14 @@ static uint32_t dxvk_guest_call_locked(uint32_t guest,unsigned kind,unsigned slo
         if(query&&query->kind==16u)query->query_type=args[0];
     }
     if(kind==16u&&slot==6u){object->issue_flags=args[0];object->issue_ns=dxvk_now_ns();}
+    /* The mouse works in the back buffer's size, as on the OpenGL ES renderer (d3d9_device.c): a touch is mapped
+     * into the presented image, and a game whose back buffer is not the default 1280x720 (or not the display's
+     * shape) otherwise gets the cursor away from the finger. IDirect3D9::CreateDevice 16 (parameters in args[4]),
+     * IDirect3DDevice9::Reset 16 (args[0]); D3DPRESENT_PARAMETERS starts with BackBufferWidth and Height. */
+    if(!result&&slot==16u&&(kind==1u||kind==2u)){
+        uint32_t pp=kind==1u?args[4]:args[0];
+        if(pp&&void_vm_readable(pp,8)&&MEM32(pp)&&MEM32(pp+4u))void_input_set_screen_size((int)MEM32(pp),(int)MEM32(pp+4u));
+    }
     /* A FLUSH poll DXVK has answered S_FALSE for too long (dxvk_query_stall.inc): log it, answer "done". */
     if(kind==16u&&slot==7u){
         static _Thread_local dxvk_query_stall stall;

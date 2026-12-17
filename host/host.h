@@ -306,6 +306,7 @@ void void_raise_cxx(void);
 uint32_t void_window_main(void);
 uint32_t void_window_thread(uint32_t hwnd);
 void void_window_client_size(uint32_t hwnd, int *w, int *h);
+void void_window_origin(uint32_t hwnd, int *x, int *y);
 /* APK physical display size, retained across surface loss; absent in the shell. */
 int void_android_display_size(int *w, int *h);
 int void_android_render_ready(void);
