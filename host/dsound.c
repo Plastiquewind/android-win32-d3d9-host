@@ -647,6 +647,17 @@ static const void_fn dsound_methods[] = {
 static void_com_class dsound_class = { "IDirectSound8", 12, dsound_methods, 0 };
 
 /* dsound.dll ordinal 11: DirectSoundCreate8(guid, ppDS8, outer). */
+/* PORT_DSOUND_ENDPOINT (port_game.h): 1 lists one playback device with a GUID after the primary entry, as Windows
+ * does on a PC with a sound card, and GetDeviceID resolves the default playback IDs to that GUID. Engines that skip
+ * the primary entry's NULL GUID when they count devices find none without it, and play no sound. Off by default:
+ * the host otherwise reports no device GUIDs at all. */
+#ifndef PORT_DSOUND_ENDPOINT
+#define PORT_DSOUND_ENDPOINT 0
+#endif
+/* {6F3A9C2E-4B1D-4E8A-9C57-2D0B8E1F4A63}: the host's one playback device when PORT_DSOUND_ENDPOINT is 1. */
+static const uint8_t ds_endpoint_guid[16] = {0x2E, 0x9C, 0x3A, 0x6F, 0x1D, 0x4B, 0x8A, 0x4E,
+                                             0x9C, 0x57, 0x2D, 0x0B, 0x8E, 0x1F, 0x4A, 0x63};
+
 static uint32_t ds_create(uint32_t outer, uint32_t out)
 {
     if (!out || !void_vm_writable(out, 4)) return DSERR_INVALIDPARAM;
@@ -687,7 +698,20 @@ static uint32_t ds_playback_enumerate(uint32_t callback, uint32_t context, int w
     uint32_t description = ds_enum_string("Android DirectSound", wide), module = ds_enum_string("dsound.dll", wide);
     if (!description || !module) { void_gfree(description); void_gfree(module); return 0x8007000Eu; }
     uint32_t args[4] = {0, description, module, context};
-    void_call_guest(callback, 4, args, 1);
+    uint32_t more = void_call_guest(callback, 4, args, 1);
+#if PORT_DSOUND_ENDPOINT
+    /* Windows lists the primary entry (NULL GUID) and then each device with its GUID, and stops when the callback
+     * returns FALSE. */
+    uint32_t guid = more ? void_galloc(16) : 0;
+    if (guid) {
+        memcpy(GPTR(guid), ds_endpoint_guid, 16);
+        args[0] = guid;
+        void_call_guest(callback, 4, args, 1);
+        void_gfree(guid);
+    }
+#else
+    (void)more;
+#endif
     void_gfree(description);
     void_gfree(module);
     void_set_last_error(0);
@@ -701,6 +725,19 @@ WINAPI_ORDINAL("dsound.dll", GetDeviceID, 9, 2)
     uint32_t source = ARG(0), destination = ARG(1);
     if (!source || !destination || !void_vm_readable(source, 16) || !void_vm_writable(destination, 16))
         return DSERR_INVALIDPARAM;
+#if PORT_DSOUND_ENDPOINT
+    /* DSDEVID_DefaultPlayback {DEF00000-...} and DSDEVID_DefaultVoicePlayback {DEF00002-...}, and the device's
+     * own GUID, resolve to the device; capture IDs stay unavailable. */
+    static const uint8_t default_playback[16] = {0x00, 0x00, 0xF0, 0xDE, 0x6D, 0x9C, 0xED, 0x47,
+                                                 0xAA, 0xF1, 0x4D, 0xDA, 0x8F, 0x2B, 0x5C, 0x03};
+    uint8_t voice_playback[16];
+    memcpy(voice_playback, default_playback, 16); voice_playback[0] = 0x02;
+    if (void_guid_equal(source, default_playback) || void_guid_equal(source, voice_playback) ||
+        void_guid_equal(source, ds_endpoint_guid)) {
+        memcpy(GPTR(destination), ds_endpoint_guid, 16);
+        return DS_OK;
+    }
+#endif
     /* No concrete endpoint GUID is registered: playback exposes its actual
      * software mixer through the NULL/default device, and capture is absent.
      * A random GUID is not a validated device identifier. Default/voice
