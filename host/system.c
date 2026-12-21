@@ -619,6 +619,14 @@ WINAPI_EXPORT(OLE, CoCreateInstance, 5)
         void_log("[void] CoCreateInstance(%s, iid %s): DirectSound = %08X", clsid, iid, result);
         return result;
     }
+    /* XAudio2, when the game opts in (xaudio2.c). */
+    extern int void_xaudio2_create(uint32_t clsid, uint32_t iid, uint32_t out, uint32_t *result);
+    uint32_t xaudio2;
+    if (ARG(1) && void_xaudio2_create(ARG(0), ARG(3), 0, &xaudio2)) {    /* XAudio2 does not aggregate */
+        if (ARG(4)) MEM32(ARG(4)) = 0;
+        return 0x80040110u;                                                     /* CLASS_E_NOAGGREGATION */
+    }
+    if (!ARG(1) && void_xaudio2_create(ARG(0), ARG(3), ARG(4), &xaudio2)) return xaudio2;
     void_log("[void] CoCreateInstance(%s, iid %s) from %08X: class not registered", clsid, iid, g_cur_func);
     if (ARG(4)) MEM32(ARG(4)) = 0;
     return REGDB_E_CLASSNOTREG_;

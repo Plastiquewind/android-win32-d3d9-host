@@ -112,9 +112,23 @@ static void notify_passed(dsbuf_t *b, uint32_t from, uint32_t to, int wrapped)
     }
 }
 
+/* Other producers mixed into the same output (xaudio2.c): each adds `frames` stereo frames to `mix`, called on the
+ * mixer thread under mix_lock. None by default. */
+static void (*inputs[4])(float *mix, uint32_t frames);
+static int input_count;
+static void start_mixer(void);
+void void_audio_add_input(void (*input)(float *mix, uint32_t frames))
+{
+    pthread_mutex_lock(&mix_lock);
+    if (input_count < 4) inputs[input_count++] = input;
+    pthread_mutex_unlock(&mix_lock);
+    start_mixer();
+}
+
 static void mix_chunk(float *mix, uint32_t frames)
 {
     memset(mix, 0, sizeof(float) * 2 * frames);
+    for (int i = 0; i < input_count; ++i) inputs[i](mix, frames);
     for (dsbuf_t *b = buffers; b; b = b->next) {
         if (b->primary || !b->playing || !b->size || !b->block) continue;
         float vol = b->volume <= -10000 ? 0.0f : powf(10.0f, (float)b->volume / 2000.0f);
