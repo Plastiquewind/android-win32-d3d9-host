@@ -524,6 +524,12 @@ WINAPI_EXPORT(WINMM, timeGetTime, 0) { return void_tick_ms(); }
 WINAPI_EXPORT(WINMM, timeBeginPeriod, 1) { return 0; }
 WINAPI_EXPORT(WINMM, timeEndPeriod, 1) { return 0; }
 
+/* The waveform API has no devices here, as on a PC without a sound card: audio goes through DirectSound.
+ * Engines that count the devices (to notice a device change, or to pick an output) then take another path;
+ * the other wave functions stay unimplemented, since without a device Windows would not reach them. */
+WINAPI_EXPORT(WINMM, waveOutGetNumDevs, 0) { return 0; }
+WINAPI_EXPORT(WINMM, waveInGetNumDevs, 0) { return 0; }
+
 typedef struct {
     uint32_t id, delay, callback, user, flags;
     volatile int active;
@@ -613,6 +619,14 @@ WINAPI_EXPORT(OLE, CoCreateInstance, 5)
         void_log("[void] CoCreateInstance(%s, iid %s): DirectSound = %08X", clsid, iid, result);
         return result;
     }
+    /* XAudio2, when the game opts in (xaudio2.c). */
+    extern int void_xaudio2_create(uint32_t clsid, uint32_t iid, uint32_t out, uint32_t *result);
+    uint32_t xaudio2;
+    if (ARG(1) && void_xaudio2_create(ARG(0), ARG(3), 0, &xaudio2)) {    /* XAudio2 does not aggregate */
+        if (ARG(4)) MEM32(ARG(4)) = 0;
+        return 0x80040110u;                                                     /* CLASS_E_NOAGGREGATION */
+    }
+    if (!ARG(1) && void_xaudio2_create(ARG(0), ARG(3), ARG(4), &xaudio2)) return xaudio2;
     void_log("[void] CoCreateInstance(%s, iid %s) from %08X: class not registered", clsid, iid, g_cur_func);
     if (ARG(4)) MEM32(ARG(4)) = 0;
     return REGDB_E_CLASSNOTREG_;

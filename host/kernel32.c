@@ -676,6 +676,80 @@ WINAPI_EXPORT(K32, EnumSystemLocalesA, 2)
     return 1;
 }
 
+/* ------------------------------------------------------------ geography */
+/* The user's location (Region settings) follows the user locale above.
+ * Values are those Windows 11 answers; names are given in English, as
+ * Windows does when no other display language is installed. */
+#define GEOCLASS_NATION_ 16u
+#define GEOID_NOT_AVAILABLE_ 0xFFFFFFFFu
+#define ERROR_INVALID_FLAGS_ 1004u
+
+typedef struct {
+    uint32_t id;
+    const char *iso2, *iso3, *friendly, *official, *lat, *lon, *un, *parent, *dial, *currency, *symbol;
+} geo_nation;
+
+static const geo_nation geo_nations[] = {
+    {244, "US", "USA", "United States", "United States of America", "39.450", "-98.908", "840", "23581", "1",
+     "USD", "$"},
+    {203, "RU", "RUS", "Russia", "Russian Federation", "63.140", "103.890", "643", "47609", "7",
+     "RUB", "\xE2\x82\xBD"},
+};
+
+static const geo_nation *geo_find(uint32_t id)
+{
+    for (size_t i = 0; i < sizeof geo_nations / sizeof geo_nations[0]; ++i)
+        if (geo_nations[i].id == id) return &geo_nations[i];
+    return NULL;
+}
+
+WINAPI_EXPORT(K32, GetUserGeoID, 1)
+{
+    if (ARG(0) != GEOCLASS_NATION_) return GEOID_NOT_AVAILABLE_;
+    return canonical_lcid(0x0400) == LCID_RU_RU ? 203u : 244u;
+}
+
+/* GetGeoInfoA/W(location, type, data, cch, language): characters written
+ * with the terminator, or the size needed when cch is 0. */
+static uint32_t get_geo_info(int wide)
+{
+    const geo_nation *g = geo_find(ARG(0));
+    uint32_t type = ARG(1), out = ARG(2), cap = ARG(3), lang = canonical_lcid(ARG(4));
+    char tmp[32];
+    const char *value;
+    if (!g) { void_set_last_error(ERROR_INVALID_PARAMETER_); return 0; }
+    switch (type) {
+    case 1: sprintf(tmp, "%u", g->id); value = tmp; break;                   /* GEO_NATION */
+    case 2: value = g->lat; break;                                           /* GEO_LATITUDE */
+    case 3: value = g->lon; break;                                           /* GEO_LONGITUDE */
+    case 4: value = g->iso2; break;                                          /* GEO_ISO2 */
+    case 5: value = g->iso3; break;                                          /* GEO_ISO3 */
+    case 6:                                                                  /* GEO_RFC1766 */
+        snprintf(tmp, sizeof tmp, "%s-%c%c", lang == LCID_RU_RU ? "ru" : "en",
+                 g->iso2[0] | 0x20, g->iso2[1] | 0x20);
+        value = tmp;
+        break;
+    case 7: sprintf(tmp, "%08x", lang); value = tmp; break;                  /* GEO_LCID */
+    case 8: value = g->friendly; break;                                      /* GEO_FRIENDLYNAME */
+    case 9: value = g->official; break;                                      /* GEO_OFFICIALNAME */
+    case 10: case 11: return 0;              /* GEO_TIMEZONES, GEO_OFFICIALLANGUAGES: empty, no error */
+    case 12: value = g->un; break;                                           /* GEO_ISO_UN_NUMBER */
+    case 13: value = g->parent; break;                                       /* GEO_PARENT */
+    case 14: value = g->dial; break;                                         /* GEO_DIALINGCODE */
+    case 15: value = g->currency; break;                                     /* GEO_CURRENCYCODE */
+    case 16: value = g->symbol; break;                                       /* GEO_CURRENCYSYMBOL */
+    default: void_set_last_error(ERROR_INVALID_FLAGS_); return 0;
+    }
+    uint32_t need = wide ? void_utf8_to_gw(value, 0, 0) : utf8_to_cp(value, 1252, 0, 0);
+    if (!cap) return need;
+    if (need > cap) { void_set_last_error(ERROR_INSUFFICIENT_BUFFER_); return 0; }
+    if (wide) void_utf8_to_gw(value, out, cap); else utf8_to_cp(value, 1252, out, cap);
+    return need;
+}
+
+WINAPI_EXPORT(K32, GetGeoInfoA, 5) { return get_geo_info(0); }
+WINAPI_EXPORT(K32, GetGeoInfoW, 5) { return get_geo_info(1); }
+
 /* ---------------------------------------------------------- string types */
 static uint16_t ctype1(uint32_t c)
 {

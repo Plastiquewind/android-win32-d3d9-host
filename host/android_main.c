@@ -575,7 +575,19 @@ JNIEXPORT jboolean JNICALL PORT_JNI(GameActivity, nativePointer)(JNIEnv *env, jc
     float px = (x * sw - (sw - w * scale) * 0.5f) / scale;
     float py = (y * sh - (sh - h * scale) * 0.5f) / scale;
     if (px < 0 || px >= w || py < 0 || py >= h) return JNI_FALSE;
-    void_input_mouse_warp((int)px, (int)py);
+    /* The presented image is the game window's client area: a point in it is that far from the window's origin
+     * on the screen, which a game centring its window on the desktop does not keep at 0,0. */
+    int ox, oy;
+    void_window_origin(0, &ox, &oy);
+    static int logged;
+    if (logged < 8) {
+        ++logged;
+        int cw, ch;
+        void_window_client_size(0, &cw, &ch);
+        void_log("[touch] pointer %.3f,%.3f: display %dx%d, screen %dx%d, window %dx%d at %d,%d -> %d,%d",
+                 x, y, sw, sh, w, h, cw, ch, ox, oy, (int)px + ox, (int)py + oy);
+    }
+    void_input_mouse_warp((int)px + ox, (int)py + oy);
     return JNI_TRUE;
 }
 /* ------------------------------------------------------------- audio */
