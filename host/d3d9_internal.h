@@ -106,6 +106,7 @@ typedef struct d3d_format {
 } d3d_format;
 
 const d3d_format *d3d_format_find(uint32_t d3d);
+int d3d_format_srgb_read(uint32_t d3d);
 
 /* GPU-native compressed formats of the launcher's converted textures:
  * stored as they are, never decoded on the CPU. */

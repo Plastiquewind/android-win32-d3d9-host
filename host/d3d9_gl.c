@@ -1024,9 +1024,7 @@ static uint32_t srgb_mask(d3d_device *d, uint32_t ps_samplers)
     for (int s = 0; s < 16; ++s) {
         if (!(ps_samplers & (1u << s)) || !d->st.ss[s][11]) continue;
         const d3d_texture *t = (const d3d_texture *)d->st.textures[s];
-        uint32_t f = t ? t->format : 0;
-        if (f == 21 || f == 22 || f == FOURCC('D','X','T','1') || f == FOURCC('D','X','T','3') || f == FOURCC('D','X','T','5'))
-            mask |= 1u << s;
+        if (t && d3d_format_srgb_read(t->format)) mask |= 1u << s;
     }
     const d3d_surface *rt = d->rt[0];
     if (d->st.rs[194] && rt && (rt->format == 21 || rt->format == 22)) mask |= 1u << 16;

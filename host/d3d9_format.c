@@ -72,6 +72,14 @@ const d3d_format *d3d_format_find(uint32_t d3d)
     return NULL;
 }
 
+/* Formats D3DSAMP_SRGBTEXTURE linearizes, which are those with QUERY_SRGBREAD: the 8-bit colour and
+ * block-compressed ones and L8, but not A8L8 (as in DXVK; DXT2 and DXT4 are left out as before). */
+int d3d_format_srgb_read(uint32_t d3d)
+{
+    return d3d == 21 || d3d == 22 || d3d == 50 || d3d == FOURCC('D','X','T','1') ||
+        d3d == FOURCC('D','X','T','3') || d3d == FOURCC('D','X','T','5');
+}
+
 /* The converter's formats: ETC2 RGB, ETC2 RGBA, ASTC 4x4 and 5x5. */
 static const d3d_native_format natives[] = {
     {FOURCC('H','5','E','1'), GL_COMPRESSED_RGB8_ETC2,        4, 4, 8,  0},

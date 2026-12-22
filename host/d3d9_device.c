@@ -197,8 +197,7 @@ static int format_supported(uint32_t usage, uint32_t rtype, uint32_t format)
     if (usage & 0x00020000u) {                                       /* QUERY_FILTER */
         return !(format == 114 || format == 115 || format == 116 || format == 34 || format == 36 || format == 81);
     }
-    if (usage & 0x00040000u) return format == 21 || format == 22 || format == FOURCC('D','X','T','1') ||
-        format == FOURCC('D','X','T','3') || format == FOURCC('D','X','T','5');  /* QUERY_SRGBREAD */
+    if (usage & 0x00040000u) return d3d_format_srgb_read(format);   /* QUERY_SRGBREAD */
     if (usage & 0x00010000u) return format == 21 || format == 22;    /* QUERY_SRGBWRITE */
     return format != FOURCC('N','U','L','L');
 }

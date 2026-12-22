@@ -1460,10 +1460,10 @@ void d3d_shader_trace(void)
     for (unsigned slot = 0; dev && slot < 16; ++slot) if (p->ps_sampler_mask & (1u << slot)) {
         d3d_texture *t = (d3d_texture *)dev->st.textures[slot];
         const uint32_t *ss = dev->st.ss[slot];
-        void_log("[trace]   sampler p%u texture=%u target=%X format=%u depth=%u levels=%u lod=%u mag=%u min=%u mip=%u maxMip=%u",
+        void_log("[trace]   sampler p%u texture=%u target=%X format=%u depth=%u levels=%u lod=%u mag=%u min=%u mip=%u maxMip=%u srgb=%u",
             slot, t ? t->gl : 0, t ? t->target : 0, t && t->fmt ? t->fmt->d3d : 0,
             t && t->fmt ? t->fmt->depth : 0, t ? t->levels : 0, t ? t->lod : 0,
-            ss[5], ss[6], ss[7], ss[9]);
+            ss[5], ss[6], ss[7], ss[9], ss[11]);
     }
     static program_t *shown[256];
     static int shown_count;

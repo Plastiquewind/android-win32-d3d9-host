@@ -7,6 +7,11 @@ static uint8_t random_byte(void) { seed = seed * 1664525u + 1013904223u; return 
 
 int main(void)
 {
+    /* D3DSAMP_SRGBTEXTURE: L8 is linearized, A8L8, A8 and the signed and float formats are not. */
+    const uint32_t srgb[] = { 21, 22, 50, FOURCC('D','X','T','1'), FOURCC('D','X','T','3'), FOURCC('D','X','T','5') };
+    const uint32_t linear[] = { 0, 23, 28, 35, 51, 60, 63, 81, 113, FOURCC('A','T','I','1'), FOURCC('A','T','I','2') };
+    for (unsigned i = 0; i < sizeof srgb / sizeof *srgb; ++i) assert(d3d_format_srgb_read(srgb[i]));
+    for (unsigned i = 0; i < sizeof linear / sizeof *linear; ++i) assert(!d3d_format_srgb_read(linear[i]));
     const int convs[] = { CONV_DXT1, CONV_DXT3, CONV_DXT5, CONV_ATI1, CONV_ATI2 };
     unsigned checked = 0;
     for (unsigned c = 0; c < 5; ++c) for (uint32_t w = 1; w <= 33; ++w) for (uint32_t h = 1; h <= 17; ++h) {
