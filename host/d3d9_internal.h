@@ -23,6 +23,14 @@ static inline uint32_t d3d_call_guest(gva_t va, int nargs, const gva_t *args) { 
 #include <GLES2/gl2ext.h>
 #include "../reference/mojoshader/mojoshader.h"
 
+/* 1 (port_game.h): where OpenGL ES and DXVK would draw the same Direct3D calls slightly differently, do as DXVK. */
+#ifndef PORT_GLES_MATCH_DXVK
+#define PORT_GLES_MATCH_DXVK 0
+#endif
+/* Direct3D 9's half-pixel offset, in half pixels (clip space is two units wide, so 1 / width is one). DXVK shifts by
+ * 1/128 pixel less, so that passes which point sample exactly between two texels get the one the PC gives them. */
+#define D3D_HALF_PIXEL (PORT_GLES_MATCH_DXVK ? 1.0f - 2.0f / 128.0f : 1.0f)
+
 /* Interface IDs (d3d9.h), checked against the system d3d9.dll. */
 static const uint8_t IID_IUnknown[16] = {0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00,0xC0,0x00,0x00,0x00,0x00,0x00,0x00,0x46};   /* {00000000-0000-0000-C000-000000000046} */
 static const uint8_t IID_IDirect3D9[16] = {0xCA,0xCB,0xBD,0x81,0xD4,0x64,0x6D,0x42,0xAE,0x8D,0xAD,0x01,0x47,0xF4,0x27,0x5C};   /* {81BDCBCA-64D4-426D-AE8D-AD0147F4275C} */
@@ -107,6 +115,8 @@ typedef struct d3d_format {
 
 const d3d_format *d3d_format_find(uint32_t d3d);
 int d3d_format_srgb_read(uint32_t d3d);
+GLenum d3d_format_srgb_internal(GLenum internal);
+void d3d_apply_swizzle(GLenum target, const d3d_format *f, uint32_t usage);
 void d3d_format_use_norm16(void);
 
 /* GPU-native compressed formats of the launcher's converted textures:
@@ -342,6 +352,7 @@ void d3d_gl_present(d3d_device *dev);
 void d3d_gl_frame_pace(void);
 void d3d_gl_bind_targets(d3d_device *dev);
 void d3d_gl_forget_texture(GLuint tex);
+void d3d_gl_drop_srgb_view(d3d_texture *t);
 void d3d_gl_forget_buffer(GLuint buffer);
 void d3d_gl_upload_unit(void);
 void d3d_gl_apply_state(d3d_device *dev);

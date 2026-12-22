@@ -484,8 +484,8 @@ static void vertex_uniforms(d3d_device *d, const ff_locs *l)
     }
     if (l->vp >= 0) glUniform4f(l->vp, (float)d->st.viewport[0], (float)d->st.viewport[1],
         d->st.viewport[2] ? (float)d->st.viewport[2] : 1.0f, d->st.viewport[3] ? (float)d->st.viewport[3] : 1.0f);
-    if (l->half >= 0) glUniform2f(l->half, d->st.viewport[2] ? 1.0f / (float)d->st.viewport[2] : 0.0f,
-        d->st.viewport[3] ? 1.0f / (float)d->st.viewport[3] : 0.0f);
+    if (l->half >= 0) glUniform2f(l->half, d->st.viewport[2] ? D3D_HALF_PIXEL / (float)d->st.viewport[2] : 0.0f,
+        d->st.viewport[3] ? D3D_HALF_PIXEL / (float)d->st.viewport[3] : 0.0f);
     if (l->tex_matrix >= 0) glUniformMatrix4fv(l->tex_matrix, 8, GL_FALSE, d->st.transforms[16]);
     if (l->material >= 0) {
         /* D3DMATERIAL9: Diffuse, Ambient, Specular, Emissive (then Power). */

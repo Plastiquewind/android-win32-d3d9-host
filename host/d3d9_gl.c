@@ -180,6 +180,7 @@ static void follow_window(void)
     void_android_window_ack(serial);
 }
 
+static void srgb_views_init(const char *extensions);
 static int gl_init(void)
 {
     raster_state_valid = 0;
@@ -229,6 +230,7 @@ static int gl_init(void)
     d3d_gl_limits.norm16 = extensions && strstr(extensions, "GL_EXT_texture_norm16") != NULL;
     if (d3d_gl_limits.norm16) d3d_format_use_norm16();
     gpu_profile_init(extensions);
+    srgb_views_init(extensions);
     void_log("[gl] limits: texture %u, 3D texture %u, draw buffers %u, ASTC %s, 16-bit unorm %s", d3d_gl_limits.max_texture,
         d3d_gl_limits.max_3d_texture, d3d_gl_limits.max_draw_buffers, d3d_gl_limits.astc_ldr ? "yes" : "no",
         d3d_gl_limits.norm16 ? "yes" : "no");
@@ -783,6 +785,57 @@ void d3d_gl_forget_buffer(GLuint buffer)
     if (elem_buffer == buffer) elem_buffer = FB_UNKNOWN;
 }
 
+/* PORT_GLES_MATCH_DXVK, sampling: textures sampled with D3DSAMP_SRGBTEXTURE are read through an sRGB view of
+ * their storage (GL_OES_texture_view), which linearizes each texel before filtering, as Direct3D 10 class hardware
+ * and DXVK do. Without it the shader linearizes the filtered colour (srgb_mask), which comes out darker wherever
+ * neighbouring texels differ. Textures the launcher converted (rt_native) still take that path. */
+static PFNGLTEXTUREVIEWOESPROC texture_view;
+
+static void srgb_views_init(const char *extensions)
+{
+    if (PORT_GLES_MATCH_DXVK && extensions && strstr(extensions, "GL_OES_texture_view"))
+        texture_view = (PFNGLTEXTUREVIEWOESPROC)eglGetProcAddress("glTextureViewOES");
+    void_log("[gl] sRGB textures: %s", texture_view ? "converted before filtering" : "converted in the shader");
+}
+
+void d3d_gl_drop_srgb_view(d3d_texture *t)
+{
+    d3d_texture_rt *rt = TEX_RT(t);
+    if (rt->rt_srgb) { d3d_gl_forget_texture(rt->rt_srgb); glDeleteTextures(1, &rt->rt_srgb); }
+    rt->rt_srgb = 0;
+    rt->rt_srgb_failed = 0;
+}
+
+/* The sRGB view pixel sampler `slot` reads its texture through, 0 when it reads the texture itself. */
+static GLuint srgb_view(d3d_device *d, int slot)
+{
+    d3d_texture *t = (d3d_texture *)d->st.textures[slot];
+    if (!texture_view || slot >= 16 || !d->st.ss[slot][11] || !t || !t->gl || !d3d_format_srgb_read(t->format)) return 0;
+    d3d_texture_rt *rt = TEX_RT(t);
+    if (rt->rt_srgb || rt->rt_srgb_failed) return rt->rt_srgb;
+    GLenum internal = rt->rt_native ? 0 : d3d_format_srgb_internal(t->fmt->internal);
+    rt->rt_srgb_failed = 1;
+    if (!internal) return 0;
+    while (glGetError()) {}
+    GLuint view;
+    glGenTextures(1, &view);
+    texture_view(view, t->target, t->gl, internal, 0, t->levels, 0, t->target == GL_TEXTURE_CUBE_MAP ? 6 : 1);
+    GLenum e = glGetError();
+    if (e) {
+        static int logged;
+        if (logged++ < 4) void_log("[d3d9] no sRGB view %04X of format %u: GL error %04X", internal, t->format, e);
+        glDeleteTextures(1, &view);
+        return 0;
+    }
+    d3d_gl_upload_unit();
+    glBindTexture(t->target, view);
+    glTexParameteri(t->target, GL_TEXTURE_MAX_LEVEL, (GLint)t->levels - 1);
+    d3d_apply_swizzle(t->target, t->fmt, t->usage);
+    rt->rt_srgb = view;
+    rt->rt_srgb_failed = 0;
+    return view;
+}
+
 static void bind_texture(d3d_device *d, int slot, GLuint unit)
 {
     d3d_texture *t = (d3d_texture *)d->st.textures[slot];
@@ -796,10 +849,11 @@ static void bind_texture(d3d_device *d, int slot, GLuint unit)
         return;
     }
     if (t->mips_dirty) d3d_generate_mips(t);
-    if (unit_tex[unit] != t->gl || unit_target[unit] != t->target) {
+    GLuint view = srgb_view(d, slot), gl = view ? view : t->gl;
+    if (unit_tex[unit] != gl || unit_target[unit] != t->target) {
         activate_unit(unit);
-        glBindTexture(t->target, t->gl);
-        unit_tex[unit] = t->gl;
+        glBindTexture(t->target, gl);
+        unit_tex[unit] = gl;
         unit_target[unit] = t->target;
     }
     int no_filter = t->fmt->depth || (t->fmt->is_float && t->fmt->gl_bits / (t->fmt->format == GL_RED ? 1 : t->fmt->format == GL_RG ? 2 : 4) >= 32);
@@ -1014,24 +1068,41 @@ static int draw_rebase(uint32_t base, uint32_t first, int indexed, int32_t *out_
 int d3d_shader_bind2(d3d_device *dev, d3d_shader *vs, d3d_shader *ps, int (*bgra)(d3d_device *, int, int),
     int *attr_count, const int **attr_usage, const int **attr_index, uint32_t *ps_samplers, uint32_t *vs_samplers,
     const int **ps_types, const int **vs_types);
-void d3d_shader_upload(d3d_device *dev, float half_x, float half_y, int alpha_func, float alpha_ref, uint32_t srgb);
+void d3d_shader_upload(d3d_device *dev, float half_x, float half_y, int alpha_func, float alpha_ref, uint32_t srgb,
+    const float *lod_bias);
 
 /* The sRGB conversions the draw's D3D9 states ask for (d3d9_shader.c applies them): bit n
  * linearizes what pixel sampler n returns (D3DSAMP_SRGBTEXTURE on a format CheckDeviceFormat
  * gives QUERY_SRGBREAD), bit 16 encodes colour output 0 (D3DRS_SRGBWRITEENABLE on a
  * QUERY_SRGBWRITE target). As on DX9-class hardware, sampling converts after filtering and
- * the write converts before blending. */
+ * the write converts before blending. Samplers that read an sRGB view (srgb_view) need no bit. */
 static uint32_t srgb_mask(d3d_device *d, uint32_t ps_samplers)
 {
     uint32_t mask = 0;
     for (int s = 0; s < 16; ++s) {
         if (!(ps_samplers & (1u << s)) || !d->st.ss[s][11]) continue;
         const d3d_texture *t = (const d3d_texture *)d->st.textures[s];
-        if (t && d3d_format_srgb_read(t->format)) mask |= 1u << s;
+        if (t && d3d_format_srgb_read(t->format) && !srgb_view(d, s)) mask |= 1u << s;
     }
     const d3d_surface *rt = d->rt[0];
     if (d->st.rs[194] && rt && (rt->format == 21 || rt->format == 22)) mask |= 1u << 16;
     return mask;
+}
+
+/* PORT_GLES_MATCH_DXVK: D3DSAMP_MIPMAPLODBIAS of the pixel samplers. GL ES samplers have no bias, so the shader adds
+ * it (d3d9_shader.c). Games fade streamed mips in with it. Without a mip chain, or not a number: none. Fixed-function
+ * pixel stages and reads with explicit gradients still ignore it. */
+static const float *lod_biases(d3d_device *d, uint32_t ps_samplers)
+{
+    static float bias[16];
+    for (int s = 0; s < 16; ++s) {
+        const d3d_texture *t = (const d3d_texture *)d->st.textures[s];
+        const uint32_t *ss = d->st.ss[s];
+        float b = 0;
+        if ((ps_samplers & (1u << s)) && ss[8] && ss[7] && t && t->levels > 1) b = u2f(ss[8]);
+        bias[s] = b >= -15.0f && b <= 15.0f ? b : b > 15.0f ? 15.0f : b < -15.0f ? -15.0f : 0.0f;
+    }
+    return bias;
 }
 
 static GLuint up_vbo, up_ibo;
@@ -1399,10 +1470,11 @@ static int gl_draw(d3d_device *d, uint32_t primitive, uint32_t start_vertex, uin
         if (!d3d_shader_bind2(d, vs, ps, bgra_of, &attr_count, &attr_usage, &attr_index, &ps_samplers, &vs_samplers,
                               &ps_types, &vs_types))
             return 0;
-        float hx = d->st.viewport[2] ? 1.0f / (float)d->st.viewport[2] : 0.0f;
-        float hy = d->st.viewport[3] ? 1.0f / (float)d->st.viewport[3] : 0.0f;
+        float hx = d->st.viewport[2] ? D3D_HALF_PIXEL / (float)d->st.viewport[2] : 0.0f;
+        float hy = d->st.viewport[3] ? D3D_HALF_PIXEL / (float)d->st.viewport[3] : 0.0f;
         int alpha_func = d->st.rs[15] ? (int)d->st.rs[25] : 8;
-        d3d_shader_upload(d, hx, hy, alpha_func, (float)(d->st.rs[24] & 0xFF), ps ? srgb_mask(d, ps_samplers) : 0);
+        d3d_shader_upload(d, hx, hy, alpha_func, (float)(d->st.rs[24] & 0xFF), ps ? srgb_mask(d, ps_samplers) : 0,
+            PORT_GLES_MATCH_DXVK && ps ? lod_biases(d, ps_samplers) : NULL);
     }
     for (int s = 0; s < 16; ++s) if (ps_samplers & (1u << s)) bind_texture(d, s, (GLuint)s);
     for (int s = 0; s < 4; ++s) if (vs_samplers & (1u << s)) bind_texture(d, 16 + s, (GLuint)(16 + s));

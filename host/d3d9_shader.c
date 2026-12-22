@@ -185,6 +185,23 @@ static int srgb_read_call(const char *name, size_t n)
     return 0;
 }
 
+/* PORT_GLES_MATCH_DXVK: a read of pixel sampler n (call p..e, e its closing parenthesis) with the sampler's mip bias:
+ * added to an explicit level or bias, else a bias argument. Reads with gradients keep theirs. */
+static char *biased_read(char *w, const char *p, const char *name_end, const char *e, unsigned n)
+{
+    size_t name = (size_t)(name_end - p);
+    int commas = 0, depth = 0;
+    if (name > 4 && !strncmp(name_end - 4, "Grad", 4)) { memcpy(w, p, (size_t)(e - p + 1)); return w + (e - p + 1); }
+    for (const char *q = name_end; q < e; ++q) {
+        if (*q == '(') ++depth;
+        else if (*q == ')') --depth;
+        else if (*q == ',' && depth == 1) ++commas;
+    }
+    memcpy(w, p, (size_t)(e - p));
+    w += e - p;
+    return w + sprintf(w, "%s vpLodBias[%u].%c)", commas > 1 ? " +" : ",", n / 4, "xyzw"[n & 3]);
+}
+
 /* D3DSAMP_SRGBTEXTURE: every colour read of pixel sampler n becomes void_srgb(read, 1 << n), which
  * linearizes it when the draw's vpSrgb has bit n (d3d9_gl.c srgb_mask), and colour output 0 gets
  * void_srgb_write (patch_shader) for bit 16. The helper follows the default precision lines. */
@@ -192,7 +209,7 @@ static char *fix_srgb_reads(const char *src)
 {
     size_t len = strlen(src), calls = 0;
     for (const char *p = strstr(src, "(ps_s"); p; p = strstr(p + 1, "(ps_s")) ++calls;
-    char *body = (char *)malloc(len + calls * 24 + 1), *w = body;
+    char *body = (char *)malloc(len + calls * 48 + 1), *w = body;
     for (const char *p = src; *p;) {
         if (*p == 't' && (p == src || !(isalnum((unsigned char)p[-1]) || p[-1] == '_'))) {
             const char *q = p;
@@ -211,8 +228,8 @@ static char *fix_srgb_reads(const char *src)
                 for (int depth = 0; *e; ++e) if (*e == '(') ++depth; else if (*e == ')' && --depth == 0) break;
                 if (*e == ')') {
                     w += sprintf(w, "void_srgb(");
-                    memcpy(w, p, (size_t)(e - p + 1));
-                    w += e - p + 1;
+                    if (PORT_GLES_MATCH_DXVK) w = biased_read(w, p, q, e, n);
+                    else { memcpy(w, p, (size_t)(e - p + 1)); w += e - p + 1; }
                     w += sprintf(w, ", %u)", 1u << n);
                     p = e + 1;
                     continue;
@@ -227,6 +244,9 @@ static char *fix_srgb_reads(const char *src)
     }
     *w = 0;
     const char *helper =
+#if PORT_GLES_MATCH_DXVK
+        "uniform highp vec4 vpLodBias[4];\n"
+#endif
         "uniform highp int vpSrgb;\n"
         "vec4 void_srgb(vec4 c, highp int bit) {\n"
         "\tif ((vpSrgb & bit) == 0) return c;\n"
@@ -602,7 +622,7 @@ typedef struct program {
     GLuint gl, vs_gl, ps_gl;
     int owns_vs, owns_ps;
     GLint loc_vs_f, loc_vs_i, loc_vs_b, loc_ps_f, loc_ps_i, loc_ps_b;
-    GLint loc_flip, loc_half, loc_alpha_func, loc_alpha_ref, loc_srgb;
+    GLint loc_flip, loc_half, loc_alpha_func, loc_alpha_ref, loc_srgb, loc_lod_bias;
     umap_t vs_map[256], ps_map[256];
     int vs_map_count, ps_map_count;
     int vs_f_count, vs_i_count, vs_b_count, ps_f_count, ps_i_count, ps_b_count;
@@ -617,6 +637,7 @@ typedef struct program {
     int last_alpha_func;
     float last_alpha_ref;
     uint32_t last_srgb;           /* GL starts vpSrgb at zero */
+    float last_lod_bias[16];      /* and vpLodBias */
     uint32_t uploaded_generation;
     struct program *next;
 } program_t;
@@ -1119,6 +1140,7 @@ static program_t *link_program(d3d_shader *vs, d3d_shader *ps, uint32_t bgra_mas
     p->loc_alpha_func = glGetUniformLocation(p->gl, "vpAlphaFunc");
     p->loc_alpha_ref = glGetUniformLocation(p->gl, "vpAlphaRef");
     p->loc_srgb = glGetUniformLocation(p->gl, "vpSrgb");
+    p->loc_lod_bias = glGetUniformLocation(p->gl, "vpLodBias");
     if (p->loc_flip >= 0) glUniform1f(p->loc_flip, -1.0f);
     /* Render targets already store D3D's top-down rows; VPOS needs no second flip. */
     GLint vpos = glGetUniformLocation(p->gl, "vposFlip");
@@ -1211,7 +1233,8 @@ static void upload_ints(GLint loc, int32_t *held, const int32_t *fresh, int coun
 }
 
 
-void d3d_shader_upload(d3d_device *dev, float half_x, float half_y, int alpha_func, float alpha_ref, uint32_t srgb)
+void d3d_shader_upload(d3d_device *dev, float half_x, float half_y, int alpha_func, float alpha_ref, uint32_t srgb,
+    const float *lod_bias)
 {
     program_t *p = current_program;
     if (!p) return;
@@ -1250,6 +1273,11 @@ void d3d_shader_upload(d3d_device *dev, float half_x, float half_y, int alpha_fu
     if (p->loc_srgb >= 0 && p->last_srgb != srgb) {
         glUniform1i(p->loc_srgb, (GLint)srgb);
         p->last_srgb = srgb;
+    }
+    if (lod_bias && p->loc_lod_bias >= 0 && memcmp(p->last_lod_bias, lod_bias, sizeof p->last_lod_bias)) {
+        /* The linker may drop trailing elements no read uses; GL ignores what is sent past the end. */
+        glUniform4fv(p->loc_lod_bias, 4, lod_bias);
+        memcpy(p->last_lod_bias, lod_bias, sizeof p->last_lod_bias);
     }
 }
 
@@ -1460,10 +1488,12 @@ void d3d_shader_trace(void)
     for (unsigned slot = 0; dev && slot < 16; ++slot) if (p->ps_sampler_mask & (1u << slot)) {
         d3d_texture *t = (d3d_texture *)dev->st.textures[slot];
         const uint32_t *ss = dev->st.ss[slot];
-        void_log("[trace]   sampler p%u texture=%u target=%X format=%u depth=%u levels=%u lod=%u mag=%u min=%u mip=%u maxMip=%u srgb=%u",
+        float bias;
+        memcpy(&bias, &ss[8], sizeof bias);
+        void_log("[trace]   sampler p%u texture=%u target=%X format=%u depth=%u levels=%u lod=%u mag=%u min=%u mip=%u maxMip=%u srgb=%u bias=%g",
             slot, t ? t->gl : 0, t ? t->target : 0, t && t->fmt ? t->fmt->d3d : 0,
             t && t->fmt ? t->fmt->depth : 0, t ? t->levels : 0, t ? t->lod : 0,
-            ss[5], ss[6], ss[7], ss[9], ss[11]);
+            ss[5], ss[6], ss[7], ss[9], ss[11], (double)bias);
     }
     static program_t *shown[256];
     static int shown_count;

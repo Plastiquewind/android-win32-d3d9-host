@@ -29,7 +29,7 @@ static GLenum face_target(d3d_texture *t, uint32_t face)
 
 static int is_render_target_usage(uint32_t usage) { return (usage & (D3DUSAGE_RENDERTARGET | D3DUSAGE_DEPTHSTENCIL)) != 0; }
 
-static void apply_swizzle(GLenum target, const d3d_format *f, uint32_t usage)
+void d3d_apply_swizzle(GLenum target, const d3d_format *f, uint32_t usage)
 {
     GLint sw[4] = { f->swizzle[0], f->swizzle[1], f->swizzle[2], f->swizzle[3] };
     if ((usage & D3DUSAGE_RENDERTARGET) && (f->d3d == 21 || f->d3d == 22 || f->d3d == 35)) {
@@ -74,7 +74,7 @@ static void run_surface_create(void *args)
     glTexStorage2D(GL_TEXTURE_2D, 1, s->fmt->internal, (GLsizei)s->width, (GLsizei)s->height);
     glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
     glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
-    apply_swizzle(GL_TEXTURE_2D, s->fmt, s->usage | (s->fmt->depth ? 0 : D3DUSAGE_RENDERTARGET));
+    d3d_apply_swizzle(GL_TEXTURE_2D, s->fmt, s->usage | (s->fmt->depth ? 0 : D3DUSAGE_RENDERTARGET));
     GLenum e = glGetError();
     if (e) void_log("[d3d9] surface %ux%u format %u: GL error %04X", s->width, s->height, s->format, e);
 }
@@ -194,6 +194,7 @@ static void run_set_storage(void *args)
     const storage_args *a = (const storage_args *)args;
     d3d_texture *t = a->t;
     const d3d_native_format *native = a->native;
+    d3d_gl_drop_srgb_view(t);
     GLuint old = t->gl;
     glGenTextures(1, &t->gl);
     d3d_gl_upload_unit();
@@ -201,7 +202,7 @@ static void run_set_storage(void *args)
     glTexStorage2D(t->target, (GLsizei)t->levels, native ? native->internal : t->fmt->internal, (GLsizei)t->width,
                    (GLsizei)t->height);
     glTexParameteri(t->target, GL_TEXTURE_MAX_LEVEL, (GLint)t->levels - 1);
-    apply_swizzle(t->target, t->fmt, t->usage);
+    d3d_apply_swizzle(t->target, t->fmt, t->usage);
     d3d_gl_forget_texture(old);
     glDeleteTextures(1, &old);
     GLenum e = glGetError();
@@ -388,6 +389,7 @@ static void_com_class texture_class, cube_class, volume_class;
 static void run_texture_free(void *args)
 {
     d3d_texture *t = *(d3d_texture **)args;
+    d3d_gl_drop_srgb_view(t);
     if (t->gl) { d3d_gl_forget_texture(t->gl); glDeleteTextures(1, &t->gl); }
     free(t->surfaces);
     free(t);
@@ -431,7 +433,7 @@ static void run_texture_create(void *args)
     else
         glTexStorage2D(t->target, (GLsizei)t->levels, internal, (GLsizei)t->width, (GLsizei)t->height);
     glTexParameteri(t->target, GL_TEXTURE_MAX_LEVEL, (GLint)t->levels - 1);
-    apply_swizzle(t->target, t->fmt, t->usage);
+    d3d_apply_swizzle(t->target, t->fmt, t->usage);
     GLenum e = glGetError();
     if (e && native) void_log("[d3d9] converted texture %ux%u levels %u format %.4s: GL error %04X", t->width, t->height,
                               t->levels, (const char *)&native->fourcc, e);

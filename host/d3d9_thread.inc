@@ -106,6 +106,8 @@ typedef struct {
     int has_gl;                           /* game: GL storage was asked for */
     const d3d_native_format *rt_native;   /* render: the blocks the GL storage holds */
     uint32_t rt_lod;                      /* render: SetLOD as applied */
+    GLuint rt_srgb;                       /* render: the storage seen as sRGB (d3d_gl_srgb_view), 0 until sampled so */
+    int rt_srgb_failed;                   /* render: no such view, the shader converts */
 } d3d_texture_rt;
 typedef struct {
     d3d_surface s;

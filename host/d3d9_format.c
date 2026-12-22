@@ -97,6 +97,12 @@ int d3d_format_srgb_read(uint32_t d3d)
         d3d == FOURCC('D','X','T','3') || d3d == FOURCC('D','X','T','5');
 }
 
+/* The sRGB format of the same texture view class, 0 when there is none. */
+GLenum d3d_format_srgb_internal(GLenum internal)
+{
+    return internal == GL_RGBA8 ? GL_SRGB8_ALPHA8 : internal == GL_R8 ? GL_SR8_EXT : 0;
+}
+
 /* The converter's formats: ETC2 RGB, ETC2 RGBA, ASTC 4x4 and 5x5. */
 static const d3d_native_format natives[] = {
     {FOURCC('H','5','E','1'), GL_COMPRESSED_RGB8_ETC2,        4, 4, 8,  0},

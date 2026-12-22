@@ -107,8 +107,36 @@ static void cached_binds(void)
     for (unsigned i = 0; i < 1024; ++i) assert(programs[i] == NULL);
 }
 
+/* Texture reads: linearized by the draw's mask, and with PORT_GLES_MATCH_DXVK given the sampler's mip bias. */
+static void texture_reads(void)
+{
+    const char *head = "#version 310 es\nprecision highp float;\n";
+    const struct { const char *read, *biased; } cases[] = {
+        { "texture2D(ps_s0, io_0.xy)", "texture2D(ps_s0, io_0.xy, vpLodBias[0].x)" },
+        { "texture2D(ps_s5, max(a.xy, b.xy))", "texture2D(ps_s5, max(a.xy, b.xy), vpLodBias[1].y)" },
+        { "texture2D(ps_s2, a.xy, a.w)", "texture2D(ps_s2, a.xy, a.w + vpLodBias[0].z)" },
+        { "texture2DProj(ps_s15, a)", "texture2DProj(ps_s15, a, vpLodBias[3].w)" },
+        { "texture2DLod(ps_s1, a.xy, 0.0)", "texture2DLod(ps_s1, a.xy, 0.0 + vpLodBias[0].y)" },
+        { "textureCube(ps_s3, a.xyz)", "textureCube(ps_s3, a.xyz, vpLodBias[0].w)" },
+        { "texture2DGrad(ps_s4, a.xy, b.xy, c.xy)", "texture2DGrad(ps_s4, a.xy, b.xy, c.xy)" },
+    };
+    for (unsigned i = 0; i < sizeof cases / sizeof *cases; ++i) {
+        char src[256], want[256];
+        unsigned n = 0;
+        snprintf(src, sizeof src, "%sr0 = %s;\n", head, cases[i].read);
+        assert(sscanf(strstr(src, "ps_s"), "ps_s%u", &n) == 1);
+        snprintf(want, sizeof want, "r0 = void_srgb(%s, %u);\n",
+            PORT_GLES_MATCH_DXVK ? cases[i].biased : cases[i].read, 1u << n);
+        char *out = fix_srgb_reads(src);
+        assert(strstr(out, want) && !strstr(out, "vpLodBias[4]\n"));
+        assert(!strstr(out, "uniform highp vec4 vpLodBias[4];") == !PORT_GLES_MATCH_DXVK);
+        free(out);
+    }
+}
+
 int main(void)
 {
+    texture_reads();
     aligned_hashes();
     exact_keys();
     cached_binds();
