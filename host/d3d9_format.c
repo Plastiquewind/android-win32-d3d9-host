@@ -9,7 +9,7 @@
 #define Z GL_ZERO
 #define O GL_ONE
 
-static const d3d_format formats[] = {
+static d3d_format formats[] = {   /* changed only by d3d_format_use_norm16 */
     /* d3d  bits block internal                 format              type                              conv            swizzle        d s rt f glbits */
     {20,  24, 0, GL_RGB8,                 GL_RGB,             GL_UNSIGNED_BYTE,                 CONV_NONE,      {B, G, R, O}, 0, 0, 0, 0, 24},
     {21,  32, 0, GL_RGBA8,                GL_RGBA,            GL_UNSIGNED_BYTE,                 CONV_NONE,      {B, G, R, A}, 0, 0, 1, 0, 32},
@@ -70,6 +70,23 @@ const d3d_format *d3d_format_find(uint32_t d3d)
 {
     for (size_t i = 0; i < sizeof formats / sizeof formats[0]; ++i) if (formats[i].d3d == d3d) return &formats[i];
     return NULL;
+}
+
+/* GL_EXT_texture_norm16 (d3d_gl_init, before any texture exists): L16, G16R16 and A16B16G16R16 are stored as
+ * they are, filter, and the latter two are render targets as on the PC. Without it they are 32-bit float
+ * textures, sampled unfiltered. */
+void d3d_format_use_norm16(void)
+{
+    for (size_t i = 0; i < sizeof formats / sizeof formats[0]; ++i) {
+        d3d_format *f = &formats[i];
+        if (f->d3d != 81 && f->d3d != 34 && f->d3d != 36) continue;
+        f->internal = f->d3d == 81 ? GL_R16_EXT : f->d3d == 34 ? GL_RG16_EXT : GL_RGBA16_EXT;
+        f->type = GL_UNSIGNED_SHORT;
+        f->conv = CONV_NONE;
+        f->is_float = 0;
+        f->gl_bits = f->bits;
+        f->render_target = f->d3d != 81;
+    }
 }
 
 /* Formats D3DSAMP_SRGBTEXTURE linearizes, which are those with QUERY_SRGBREAD: the 8-bit colour and

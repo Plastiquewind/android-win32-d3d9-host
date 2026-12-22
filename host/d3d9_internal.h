@@ -85,8 +85,8 @@ enum {
     CONV_A1R5G5B5,
     CONV_A4R4G4B4,      /* rotate to RGBA4 */
     CONV_L16,           /* to R32F */
-    CONV_G16R16,        /* to RG32F */
-    CONV_A16B16G16R16,  /* to RGBA32F */
+    CONV_G16R16,        /* to RG32F, without GL_EXT_texture_norm16 */
+    CONV_A16B16G16R16,  /* to RGBA32F, likewise */
     CONV_BGRA_TO_RGBA,  /* byte swap for render-target textures that cannot swizzle */
     CONV_V8U8,          /* signed RG8 */
     CONV_Q8W8V8U8,
@@ -107,6 +107,7 @@ typedef struct d3d_format {
 
 const d3d_format *d3d_format_find(uint32_t d3d);
 int d3d_format_srgb_read(uint32_t d3d);
+void d3d_format_use_norm16(void);
 
 /* GPU-native compressed formats of the launcher's converted textures:
  * stored as they are, never decoded on the CPU. */
@@ -333,7 +334,7 @@ void d3d_stateblock_apply(d3d_stateblock *sb);
 
 /* d3d9_gl.c */
 /* GL implementation limits, filled by d3d_gl_init (0 before). */
-typedef struct { uint32_t max_texture, max_3d_texture, max_draw_buffers; int astc_ldr; } d3d_gl_limits_t;
+typedef struct { uint32_t max_texture, max_3d_texture, max_draw_buffers; int astc_ldr, norm16; } d3d_gl_limits_t;
 extern d3d_gl_limits_t d3d_gl_limits;
 int d3d_gl_init(void);
 void d3d_gl_device_destroy(void);

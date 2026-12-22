@@ -192,10 +192,11 @@ static int format_supported(uint32_t usage, uint32_t rtype, uint32_t format)
         return 1;
     }
     if (rtype == D3DRTYPE_VOLUMETEXTURE && f->block_bytes) return 1;
-    if (usage & 0x00100000u) return f->is_float || format == 21;   /* QUERY_VERTEXTEXTURE: like the PC */
+    if (usage & 0x00100000u) return f->is_float || format == 21 || format == 34 || format == 36 || format == 81;   /* QUERY_VERTEXTEXTURE: like the PC */
     if (usage & 0x00080000u) return !f->depth;                       /* POSTPIXELSHADER_BLENDING */
     if (usage & 0x00020000u) {                                       /* QUERY_FILTER */
-        return !(format == 114 || format == 115 || format == 116 || format == 34 || format == 36 || format == 81);
+        return !(format == 114 || format == 115 || format == 116 ||
+            ((format == 34 || format == 36 || format == 81) && !d3d_gl_limits.norm16));
     }
     if (usage & 0x00040000u) return d3d_format_srgb_read(format);   /* QUERY_SRGBREAD */
     if (usage & 0x00010000u) return format == 21 || format == 22;    /* QUERY_SRGBWRITE */

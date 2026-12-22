@@ -226,9 +226,12 @@ static int gl_init(void)
     glGetIntegerv(GL_MAX_DRAW_BUFFERS, &value); d3d_gl_limits.max_draw_buffers = (uint32_t)value;
     const char *extensions = (const char *)glGetString(GL_EXTENSIONS);
     d3d_gl_limits.astc_ldr = extensions && strstr(extensions, "GL_KHR_texture_compression_astc_ldr") != NULL;
+    d3d_gl_limits.norm16 = extensions && strstr(extensions, "GL_EXT_texture_norm16") != NULL;
+    if (d3d_gl_limits.norm16) d3d_format_use_norm16();
     gpu_profile_init(extensions);
-    void_log("[gl] limits: texture %u, 3D texture %u, draw buffers %u, ASTC %s", d3d_gl_limits.max_texture,
-        d3d_gl_limits.max_3d_texture, d3d_gl_limits.max_draw_buffers, d3d_gl_limits.astc_ldr ? "yes" : "no");
+    void_log("[gl] limits: texture %u, 3D texture %u, draw buffers %u, ASTC %s, 16-bit unorm %s", d3d_gl_limits.max_texture,
+        d3d_gl_limits.max_3d_texture, d3d_gl_limits.max_draw_buffers, d3d_gl_limits.astc_ldr ? "yes" : "no",
+        d3d_gl_limits.norm16 ? "yes" : "no");
     const char *dump = getenv("VOID_DUMP_FRAMES");
     dump_every = dump ? atoi(dump) : 0;
     const char *trace = getenv("VOID_TRACE_FRAME");
@@ -1969,9 +1972,11 @@ static int gl_read_rgba(d3d_surface *s, const uint32_t *r, float *out)
         if (s->fmt->is_float) {
             glReadPixels((GLint)r[0], (GLint)r[1], w, h, GL_RGBA, GL_FLOAT, out);
         } else {
-            uint8_t *tmp = (uint8_t *)malloc((size_t)w * (size_t)h * 4);
-            glReadPixels((GLint)r[0], (GLint)r[1], w, h, GL_RGBA, GL_UNSIGNED_BYTE, tmp);
-            d3d_gl_layout_to_rgba(GL_RGBA, GL_UNSIGNED_BYTE, tmp, (uint32_t)(w * h), out);
+            /* 16-bit unorm targets (d3d_format_use_norm16) read back in their own width. */
+            GLenum type = s->fmt->type == GL_UNSIGNED_SHORT ? GL_UNSIGNED_SHORT : GL_UNSIGNED_BYTE;
+            uint8_t *tmp = (uint8_t *)malloc((size_t)w * (size_t)h * (type == GL_UNSIGNED_SHORT ? 8 : 4));
+            glReadPixels((GLint)r[0], (GLint)r[1], w, h, GL_RGBA, type, tmp);
+            d3d_gl_layout_to_rgba(GL_RGBA, type, tmp, (uint32_t)(w * h), out);
             free(tmp);
         }
         ok = glGetError() == GL_NO_ERROR;

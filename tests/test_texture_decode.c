@@ -12,6 +12,28 @@ int main(void)
     const uint32_t linear[] = { 0, 23, 28, 35, 51, 60, 63, 81, 113, FOURCC('A','T','I','1'), FOURCC('A','T','I','2') };
     for (unsigned i = 0; i < sizeof srgb / sizeof *srgb; ++i) assert(d3d_format_srgb_read(srgb[i]));
     for (unsigned i = 0; i < sizeof linear / sizeof *linear; ++i) assert(!d3d_format_srgb_read(linear[i]));
+    /* 16-bit unorm: float textures without GL_EXT_texture_norm16, stored as they are and renderable with it. */
+    const uint32_t wide[] = { 81, 34, 36 };
+    const uint16_t texels[4] = { 0, 1, 32768, 65535 };
+    for (int norm16 = 0; norm16 < 2; ++norm16) {
+        for (unsigned i = 0; i < 3; ++i) {
+            const d3d_format *f = d3d_format_find(wide[i]);
+            uint32_t width = 64 / f->bits;
+            void *owned; size_t bytes;
+            assert(f->is_float == !norm16 && f->render_target == (norm16 && wide[i] != 81));
+            const void *gl = d3d_format_convert(f, (const uint8_t *)texels, width, 1, 8, &owned, &bytes, 0);
+            assert(bytes == (norm16 ? 8 : 16) && bytes == width * f->gl_bits / 8);
+            if (norm16) assert(!memcmp(gl, texels, 8));
+            else for (int k = 0; k < 4; ++k) assert(((const float *)gl)[k] == (float)texels[k] / 65535.0f);
+            free(owned);
+        }
+        d3d_format_use_norm16();
+    }
+    assert(!d3d_format_find(113)->conv && d3d_format_find(113)->is_float && d3d_format_find(21)->gl_bits == 32);
+    /* A depth texel is one value: two texels read two values, not eight. */
+    float depth[8];
+    d3d_gl_layout_to_rgba(GL_DEPTH_COMPONENT, GL_UNSIGNED_SHORT, texels + 2, 2, depth);
+    assert(depth[0] == 32768 / 65535.0f && depth[4] == 1.0f && depth[1] == 0 && depth[3] == 1);
     const int convs[] = { CONV_DXT1, CONV_DXT3, CONV_DXT5, CONV_ATI1, CONV_ATI2 };
     unsigned checked = 0;
     for (unsigned c = 0; c < 5; ++c) for (uint32_t w = 1; w <= 33; ++w) for (uint32_t h = 1; h <= 17; ++h) {

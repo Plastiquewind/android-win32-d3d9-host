@@ -52,13 +52,16 @@ uint16_t d3d_float_to_half(float f)
  * order; absent channels read as GL reads them (0, 0, 0, 1). */
 void d3d_gl_layout_to_rgba(GLenum format, GLenum type, const void *data, uint32_t count, float *out)
 {
-    int n = format == GL_RED ? 1 : format == GL_RG ? 2 : format == GL_RGB ? 3 : 4;
+    int n = format == GL_RED || format == GL_DEPTH_COMPONENT ? 1 : format == GL_RG ? 2 : format == GL_RGB ? 3 : 4;
     const uint8_t *b = (const uint8_t *)data;
     for (uint32_t i = 0; i < count; ++i) {
         float c[4] = { 0, 0, 0, 1 };
         switch (type) {
         case GL_UNSIGNED_BYTE:
             for (int k = 0; k < n; ++k) c[k] = b[(size_t)i * n + k] / 255.0f;
+            break;
+        case GL_UNSIGNED_SHORT:
+            for (int k = 0; k < n; ++k) c[k] = ((const uint16_t *)data)[(size_t)i * n + k] / 65535.0f;
             break;
         case GL_BYTE:
             for (int k = 0; k < n; ++k) {
