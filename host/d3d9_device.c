@@ -101,6 +101,11 @@ static uint32_t adapter_refresh_rate(void)
 {
     /* This is the selected virtual mode's rate; Android separately negotiates
      * the physical Surface refresh. Shell/legacy profiles retain 60 Hz. */
+#ifdef VOID_D3D9_HOST64
+    /* As the DXVK path of the 64-bit host lists them (host64_d3d9.c): a game refuses to start when the mode it saved,
+     * 60 Hz, is gone because the player chose another frame limit. */
+    return 60;
+#endif
     const char *text = getenv("VOID_FPS_LIMIT");
     if (!text || !*text || *text < '0' || *text > '9') return 60;
     char *end;
