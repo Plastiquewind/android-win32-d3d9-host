@@ -66,6 +66,7 @@ static void host64_record_stop(const char *text) {
 #include "host64_heap.c"
 #include "host64_sched.c"
 #include "host64_kernel32.c"
+#include "host64_hold.c"
 #include "host64_modules.c"
 #include "host64_cpuid.c"
 #include "host64_io.c"
@@ -105,6 +106,7 @@ void void_android_frame_presented(void) {
     static uint64_t last_present;
     __atomic_store_n(&frame_ready, 1, __ATOMIC_RELEASE);
     uint64_t now = now_ns();
+    if (void_game_hold_resumed()) last_present = 0;             /* the interval was the menu's, not a slow frame */
     if (last_present) {
         uint64_t us = (now - last_present) / 1000u, n = __atomic_load_n(&frame_intervals, __ATOMIC_RELAXED);
         __atomic_store_n(&frame_times_us[n % FRAME_TIMES], us > UINT32_MAX ? UINT32_MAX : (uint32_t)us, __ATOMIC_RELAXED);
@@ -121,7 +123,8 @@ int void_native_worker_affinity_apply(void) { return 0; }
 
 int void_android_render_ready(void) {
     pthread_mutex_lock(&window_lock);
-    int ready = window != NULL && !(pause_state & 1u);
+    /* A held game is paused too, but still draws the few frames a new surface is due (d3d9_hold.inc). */
+    int ready = window != NULL && (!(pause_state & 1u) || void_game_held());
     pthread_mutex_unlock(&window_lock);
     return ready;
 }
@@ -168,6 +171,7 @@ JNIEXPORT void JNICALL PORT_JNI(GameActivity, nativeSurface)(JNIEnv *env, jclass
     window = next;
     if (window) { display_width = ANativeWindow_getWidth(window); display_height = ANativeWindow_getHeight(window); }
     uint32_t serial = ++window_serial;
+    void_game_hold_surface(window != NULL);
     pthread_cond_broadcast(&window_cond);
     /* The presenter releases the old surface through the acknowledgement: wait only while the game runs. */
     struct timespec limit;
@@ -181,6 +185,26 @@ JNIEXPORT void JNICALL PORT_JNI(GameActivity, nativeSurface)(JNIEnv *env, jclass
 JNIEXPORT void JNICALL PORT_JNI(GameActivity, nativePause)(JNIEnv *env, jclass type, jboolean paused) {
     (void)env; (void)type;
     __atomic_store_n(&pause_state, paused ? 1u : 0u, __ATOMIC_RELEASE);
+    void_audio64_pause(paused != JNI_FALSE);
+}
+
+/* Stops the game itself, which nativePause does not: for a menu the activity shows over it. The sound is nativePause's,
+ * so the activity calls both, and lets go before it ends the game. */
+JNIEXPORT void JNICALL PORT_JNI(GameActivity, nativeHold)(JNIEnv *env, jclass type, jboolean hold) {
+    (void)env; (void)type;
+    void_game_hold(hold != JNI_FALSE);
+}
+
+/* The frame limit while the game runs, for a menu over it: the renderer's limiter from its next frame on. Any limiter
+ * of the game's own stays. */
+extern int void_dxvk64_native_set_frame_rate(double rate) __attribute__((weak));   /* android-port-native-libs */
+extern void d3d_gl_set_frame_limit(float fps);
+JNIEXPORT void JNICALL PORT_JNI(GameActivity, nativeFpsLimit)(JNIEnv *env, jclass type, jint fps) {
+    (void)env; (void)type;
+    if (fps < 1 || fps > 1000) return;
+    d3d_gl_set_frame_limit((float)fps);
+    int dxvk = void_dxvk64_native_set_frame_rate && void_dxvk64_native_set_frame_rate(fps);
+    host64_log("[host] frame limit %d (%s)", (int)fps, dxvk ? "DXVK" : "OpenGL ES");
 }
 
 JNIEXPORT jint JNICALL PORT_JNI(GameActivity, nativeConfigure)(JNIEnv *env, jclass type, jint fps, jint query_wait_us, jint precache_wait_us, jboolean benchmark) {

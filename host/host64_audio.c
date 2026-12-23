@@ -126,6 +126,8 @@ typedef struct au_dev {
     au_pull_fn pull;
     void *user;
     uint32_t rate;
+    int wanted, playing;            /* the guest started it; it runs (wanted, and the host does not pause the sound) */
+    struct au_dev *next;            /* g_au_devs */
     volatile int running, closing, done;
 #ifdef __ANDROID__
     AAudioStream *as;
@@ -140,7 +142,7 @@ static aaudio_data_callback_result_t au_callback(AAudioStream *as, void *user, v
     return AAUDIO_CALLBACK_RESULT_CONTINUE;
 }
 static void au_error(AAudioStream *as, void *user, aaudio_result_t e) { (void)as; (void)user; AU_LOG("[audio] stream error %d", (int)e); }
-static au_dev *au_dev_open(uint32_t rate, au_pull_fn pull, void *user) {
+static au_dev *au_out_open(uint32_t rate, au_pull_fn pull, void *user) {
     au_dev *d = (au_dev *)calloc(1, sizeof *d);
     AAudioStreamBuilder *b;
     if (!d) return NULL;
@@ -163,10 +165,8 @@ static au_dev *au_dev_open(uint32_t rate, au_pull_fn pull, void *user) {
            (int)AAudioStream_getSampleRate(d->as), rate, (int)AAudioStream_getFramesPerBurst(d->as));
     return d;
 }
-static void au_dev_start(au_dev *d) { if (d) AAudioStream_requestStart(d->as); }
-static void au_dev_stop(au_dev *d) { if (d) AAudioStream_requestPause(d->as); }
-static void au_dev_close(au_dev *d) {                /* returns once the callback is no longer running */
-    if (!d) return;
+static void au_out_run(au_dev *d, int on) { if (on) AAudioStream_requestStart(d->as); else AAudioStream_requestPause(d->as); }
+static void au_out_close(au_dev *d) {                /* returns once the callback is no longer running */
     AAudioStream_requestStop(d->as);
     AAudioStream_close(d->as);
     free(d);
@@ -192,22 +192,55 @@ static void au_sink(void *p) {
     }
     __atomic_store_n(&d->done, 1, __ATOMIC_RELEASE);
 }
-static au_dev *au_dev_open(uint32_t rate, au_pull_fn pull, void *user) {
+static au_dev *au_out_open(uint32_t rate, au_pull_fn pull, void *user) {
     au_dev *d = (au_dev *)calloc(1, sizeof *d);
     if (!d) return NULL;
     d->pull = pull; d->user = user; d->rate = rate;
     if (h_spawn(au_sink, d, 256u << 10)) { free(d); return NULL; }
     return d;
 }
-static void au_dev_start(au_dev *d) { if (d) d->running = 1; }
-static void au_dev_stop(au_dev *d) { if (d) d->running = 0; }
-static void au_dev_close(au_dev *d) {
-    if (!d) return;
+static void au_out_run(au_dev *d, int on) { d->running = on; }
+static void au_out_close(au_dev *d) {
     d->closing = 1;
     while (!__atomic_load_n(&d->done, __ATOMIC_ACQUIRE)) au_sleep_ms(1);
     free(d);
 }
 #endif
+
+/* The devices, and the host's pause over all of them (void_audio64_pause): the guest's start and stop are remembered
+ * meanwhile. A paused device takes no frames, so the buffer stays as full as it was and the library's mixer waits. */
+static hmutex g_au_m;
+static au_dev *g_au_devs;
+static int g_au_ready, g_au_paused;
+static void au_dev_update(au_dev *d) {               /* g_au_m held */
+    int on = d->wanted && !__atomic_load_n(&g_au_paused, __ATOMIC_ACQUIRE);
+    if (on != d->playing) { d->playing = on; au_out_run(d, on); }
+}
+static void au_dev_want(au_dev *d, int on) {
+    if (!d) return;
+    hm_lock(&g_au_m); d->wanted = on; au_dev_update(d); hm_unlock(&g_au_m);
+}
+static void au_dev_start(au_dev *d) { au_dev_want(d, 1); }
+static void au_dev_stop(au_dev *d) { au_dev_want(d, 0); }
+static au_dev *au_dev_open(uint32_t rate, au_pull_fn pull, void *user) {
+    au_dev *d = au_out_open(rate, pull, user);
+    if (d) { hm_lock(&g_au_m); d->next = g_au_devs; g_au_devs = d; hm_unlock(&g_au_m); }
+    return d;
+}
+static void au_dev_close(au_dev *d) {
+    if (!d) return;
+    hm_lock(&g_au_m);
+    for (au_dev **p = &g_au_devs; *p; p = &(*p)->next) if (*p == d) { *p = d->next; break; }
+    hm_unlock(&g_au_m);
+    au_out_close(d);
+}
+void void_audio64_pause(int paused) {
+    __atomic_store_n(&g_au_paused, paused != 0, __ATOMIC_RELEASE);
+    if (!__atomic_load_n(&g_au_ready, __ATOMIC_ACQUIRE)) return;      /* before the game: the first device sees the flag */
+    hm_lock(&g_au_m);
+    for (au_dev *d = g_au_devs; d; d = d->next) au_dev_update(d);
+    hm_unlock(&g_au_m);
+}
 
 /* ---- a stream: what IAudioClient, IAudioRenderClient and IAudioClock share ---- */
 typedef struct au_stream {
@@ -744,6 +777,7 @@ static void au_timePeriod(CPU *c) { c->rax = 0; }        /* TIMERR_NOERROR: time
 static void au_acm_fail(CPU *c) { c->rax = 512; }               /* ACMERR_NOTPOSSIBLE: no codecs; the library decodes itself */
 
 void void_audio64_register(void) {
+    if (!g_au_ready) { hm_init(&g_au_m); __atomic_store_n(&g_au_ready, 1, __ATOMIC_RELEASE); }
     static const struct { const char *dll, *name; void_shim64_fn fn; } t[] = {
         {"winmm.dll", "timeGetTime", au_timeGetTime},
         {"winmm.dll", "timeBeginPeriod", au_timePeriod}, {"winmm.dll", "timeEndPeriod", au_timePeriod},

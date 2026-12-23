@@ -262,6 +262,9 @@ struct void_hthread *void_handle64_thread(uint64_t handle);
 /* FMOD without an audio device (host64_fmod.c). */
 void void_fmod64_register(void);
 void void_audio64_register(void);                 /* winmm and msacm32 for an audio library, and the WASAPI device */
+void void_game_hold_wait(int follows_surface);    /* host64_hold.c: after a frame, waits while a menu is over the game */
+void void_audio64_pause(int paused);              /* any thread: silences every output and stops its clock, for the app in
+                                                   * the background or a menu over the game */
 uint64_t void_audio64_enumerator(void);          /* a new IMMDeviceEnumerator (CoCreateInstance), 0 when out of memory */
 int void_audio64_is_enumerator(const uint8_t *clsid);   /* CLSID_MMDeviceEnumerator */
 void void_files64_set_event_async(uint64_t handle);   /* SetEvent from a host thread */

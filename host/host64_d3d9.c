@@ -924,6 +924,11 @@ static void com_thunk(CPU *c) {
     if (g_knobs && slot == 12 && buf_kind(kind)) buf_unlocking(o);
     if (g_knobs && knobs_drop(kind, slot)) r = 0;
     else r = void_dxvk64_native_call(kind, o->native, slot, a);
+    /* A menu over the game holds it here, after a frame that reached the screen. A failed Present returns at once: the
+     * surface is gone, and the game has to see the lost device and reset it. */
+#ifdef __ANDROID__
+    if (!r && ((kind == KIND_DEVICE && slot == 17) || (slot == 3 && (int)kind == g_kind_swapchain))) void_game_hold_wait(1);
+#endif
     if (g_knobs) knobs_after(kind, slot, a, &r);
     if (kind == KIND_DEVICE && slot == 118 && r == 0) event_lag_created(o->native, a);
     else if (o->event_query && (int)kind == query_kind_of()) {

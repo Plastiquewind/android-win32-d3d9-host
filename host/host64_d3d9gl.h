@@ -136,7 +136,7 @@ void void_thunk_stats(uint32_t frames);
 void void_window_client_size(gva_t hwnd, int *w, int *h);
 int void_android_display_size(int *w, int *h);
 int void_android_render_ready(void);
-/* The hold behind a menu (game_hold.c) is the 32-bit host's: weak, and absent here. */
+/* The hold behind a menu (host64_hold.c): weak, for a program without it. */
 void void_game_hold_wait(int follows_surface) __attribute__((weak));
 extern void (*recomp_yield_hook)(void);
 

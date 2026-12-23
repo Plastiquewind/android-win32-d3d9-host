@@ -310,7 +310,7 @@ void void_window_origin(uint32_t hwnd, int *x, int *y);
 /* APK physical display size, retained across surface loss; absent in the shell. */
 int void_android_display_size(int *w, int *h);
 int void_android_render_ready(void);
-/* game_hold.c: the game waits after a present while the activity shows a menu. Weak: the 64-bit host has none. */
+/* game_hold.c: the game waits after a present while the activity shows a menu. Weak, for a program without it. */
 int void_game_held(void) __attribute__((weak));
 int void_game_hold_resumed(void) __attribute__((weak));
 void void_game_hold(int on);
