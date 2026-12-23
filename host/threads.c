@@ -1655,7 +1655,7 @@ static void *stall_watchdog(void *unused)
         if (second % 10 == 9) { extern void void_thunk_gate_report(void); void_thunk_gate_report(); }
 #endif
         uint64_t now = __atomic_load_n(&machine_acquires, __ATOMIC_RELAXED);
-        if (now != seen) { seen = now; quiet = 0; dumped = 0; continue; }
+        if (now != seen || (void_game_held && void_game_held())) { seen = now; quiet = 0; dumped = 0; continue; }
         if (++quiet < 5 || dumped) continue;
         dumped = 1;
         void_log("[stall] no guest thread took the machine for %d s; guest threads:", quiet);

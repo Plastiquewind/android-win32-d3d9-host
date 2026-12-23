@@ -137,6 +137,7 @@ static uint32_t dxvk_guest_call(uint32_t guest,unsigned kind,unsigned slot,const
     uint32_t result=dxvk_guest_call_locked(guest,kind,slot,args,&gate);
     void_host_gate_leave(gate);
     dxvk_lock_leave();
+    if((kind==2u&&slot==17u)||(kind==17u&&slot==3u))void_game_hold_wait(0);
     return result;
 }
 /* IDirect3D9 GetAdapterModeCount 6 / EnumAdapterModes 7: DXVK lists one mode, the Android display, and a game

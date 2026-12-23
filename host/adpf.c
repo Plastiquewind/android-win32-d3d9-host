@@ -33,9 +33,9 @@ static pthread_key_t adpf_key;
 /* Low bit blocks work; upper bits cancel intervals across every lifecycle event.
  * Start blocked until Android publishes the first ready lifecycle snapshot. */
 static _Atomic uint64_t adpf_epoch = 1;
-static int64_t adpf_target_ns = INT64_C(16666666);
+static _Atomic int64_t adpf_target_ns = INT64_C(16666666);
 
-/* Set before starting the game thread and creating its hint session. */
+/* Any thread; a session made for another target is made anew at its next interval. */
 void void_adpf_set_target(int fps)
 {
     if (fps >= 1 && fps <= 1000) adpf_target_ns = INT64_C(1000000000) / fps;
@@ -45,7 +45,7 @@ typedef struct {
     int32_t tid;
     int failed, armed;
     uint64_t epoch;
-    int64_t start;
+    int64_t start, target;
 } adpf_thread;
 static _Thread_local adpf_thread adpf_tls;
 
@@ -105,10 +105,13 @@ void void_adpf_work_begin(void)
     if ((epoch & 1u) || thread->failed) goto done;
     pthread_once(&adpf_once, adpf_load);
     if (!adpf_api.ready) goto done;
+    int64_t target = atomic_load_explicit(&adpf_target_ns, memory_order_relaxed);
+    if (thread->session && thread->target != target) { adpf_api.close(thread->session); thread->session = NULL; }
     if (!thread->session) {
+        thread->target = target;
         thread->tid = (int32_t)syscall(SYS_gettid);
         if (thread->tid <= 0) { thread->failed = 1; goto done; }
-        thread->session = adpf_api.create(adpf_api.instance, &thread->tid, 1, adpf_target_ns);
+        thread->session = adpf_api.create(adpf_api.instance, &thread->tid, 1, target);
         if (!thread->session) {
             thread->failed = 1;
             void_log("[adpf] session unavailable for tid %d", thread->tid);
@@ -119,7 +122,7 @@ void void_adpf_work_begin(void)
             adpf_api.close(thread->session); thread->session = NULL; thread->failed = 1;
             void_log("[adpf] TLS registration failed %d", error); goto done;
         }
-        void_log("[adpf] session tid %d target %lld ns", thread->tid, (long long)adpf_target_ns);
+        void_log("[adpf] session tid %d target %lld ns", thread->tid, (long long)target);
         /* The one-time lookup/session setup is not a steady workload sample. */
         goto done;
     }

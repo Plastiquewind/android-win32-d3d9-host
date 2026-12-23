@@ -180,6 +180,7 @@ void void_android_frame_presented(void)
     __atomic_store_n(&frame_ready, 1, __ATOMIC_RELEASE);
     static uint64_t last_audio_stats, last_present;
     uint64_t now = void_monotonic_ns();
+    if (void_game_hold_resumed()) last_present = 0;   /* the interval was the menu's, not a slow frame */
     if (last_present) {
         uint64_t us = (now - last_present) / 1000u, n = __atomic_load_n(&frame_intervals, __ATOMIC_RELAXED);
         __atomic_store_n(&frame_times_us[n % FRAME_TIMES], us > UINT32_MAX ? UINT32_MAX : (uint32_t)us, __ATOMIC_RELAXED);
@@ -246,7 +247,8 @@ int void_android_display_size(int *w, int *h)
 int void_android_render_ready(void)
 {
     pthread_mutex_lock(&window_lock);
-    int ready = window != NULL && !(void_audio_pause_state() & 1u);
+    /* A held game is paused too, but still draws the few frames a new surface is due (game_hold.c). */
+    int ready = window != NULL && (!(void_audio_pause_state() & 1u) || void_game_held());
     pthread_mutex_unlock(&window_lock);
     return ready;
 }
@@ -298,6 +300,7 @@ JNIEXPORT void JNICALL PORT_JNI(GameActivity, nativeSurface)(JNIEnv *env, jclass
     window = next;
     if (window) { display_width = ANativeWindow_getWidth(window); display_height = ANativeWindow_getHeight(window); }
     uint32_t serial = ++window_serial;
+    void_game_hold_surface(window != NULL);
     /* Atomic epoch invalidation only: no API/TLS/session work under this lock. */
     void_adpf_cancel(!window || (void_audio_pause_state() & 1u));
     pthread_cond_broadcast(&window_cond);
@@ -335,6 +338,14 @@ JNIEXPORT void JNICALL PORT_JNI(GameActivity, nativePause)(JNIEnv *env, jclass t
     if (void_openal_pause) void_openal_pause(pause != JNI_FALSE);
 }
 
+/* Stops the game itself, which nativePause does not: for a menu the activity shows over it. The sound and the input are
+ * nativePause's, so the activity calls both, and lets go before it ends the game. */
+JNIEXPORT void JNICALL PORT_JNI(GameActivity, nativeHold)(JNIEnv *env, jclass type, jboolean hold)
+{
+    (void)env; (void)type;
+    void_game_hold(hold != JNI_FALSE);
+}
+
 /* A part's folder as the launcher chose it (PORT_PART_<ID>, launcher/native/port_env.h), else
  * the port's own folder. */
 static int part_folder(char *out, size_t size, const char *name, const char *fallback)
@@ -365,6 +376,19 @@ static void *run_game(void *unused)
     return NULL;
 }
 
+/* The limit, kept for later surfaces, and the display rate that suits it. */
+static void window_frame_rate(int fps)
+{
+    pthread_mutex_lock(&window_lock);
+    selected_fps = fps;
+    if (window) {
+        typedef int32_t (*set_frame_rate_fn)(ANativeWindow *, float, int8_t);
+        set_frame_rate_fn set_frame_rate = (set_frame_rate_fn)dlsym(RTLD_DEFAULT, "ANativeWindow_setFrameRate");
+        if (set_frame_rate) set_frame_rate(window, (float)fps, 0);
+    }
+    pthread_mutex_unlock(&window_lock);
+}
+
 JNIEXPORT jint JNICALL PORT_JNI(GameActivity, nativeConfigure)(JNIEnv *env, jclass type, jint fps, jint query_wait_us, jint precache_wait_us, jboolean benchmark)
 {
     (void)env; (void)type;
@@ -375,17 +399,23 @@ JNIEXPORT jint JNICALL PORT_JNI(GameActivity, nativeConfigure)(JNIEnv *env, jcla
     if (setenv("VOID_DXVK_QUERY_WAIT_US", wait_value, 1)) return errno;
     snprintf(wait_value, sizeof wait_value, "%d", precache_wait_us);
     if (setenv("VOID_PRECACHE_WAIT_US", wait_value, 1)) return errno;
-    selected_fps = fps;
     benchmark_start = benchmark != JNI_FALSE;
     void_adpf_set_target(fps);
-    pthread_mutex_lock(&window_lock);
-    if (window) {
-        typedef int32_t (*set_frame_rate_fn)(ANativeWindow *, float, int8_t);
-        set_frame_rate_fn set_frame_rate = (set_frame_rate_fn)dlsym(RTLD_DEFAULT, "ANativeWindow_setFrameRate");
-        if (set_frame_rate) set_frame_rate(window, (float)fps, 0);
-    }
-    pthread_mutex_unlock(&window_lock);
+    window_frame_rate(fps);
     return 0;
+}
+
+/* The frame limit while the game runs, for a menu over it: the renderer's limiter from its next frame on, and the
+ * display's rate. The game keeps the refresh rate it was told at its start, and any limiter of its own. */
+JNIEXPORT void JNICALL PORT_JNI(GameActivity, nativeFpsLimit)(JNIEnv *env, jclass type, jint fps)
+{
+    (void)env; (void)type;
+    if (fps < 1 || fps > 1000) return;
+    void_adpf_set_target(fps);
+    d3d_gl_set_frame_limit((float)fps);
+    int dxvk = void_dxvk_native_set_frame_rate && void_dxvk_native_set_frame_rate(fps);
+    window_frame_rate(fps);
+    void_log("[host] frame limit %d (%s)", fps, dxvk ? "DXVK" : "OpenGL ES");
 }
 
 JNIEXPORT jint JNICALL PORT_JNI(GameActivity, nativeStart)(JNIEnv *env, jclass type, jstring data, jstring renderer, jboolean fixed_seed, jint render_width, jint render_height, jint execution_mode)

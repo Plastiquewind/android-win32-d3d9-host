@@ -310,6 +310,14 @@ void void_window_origin(uint32_t hwnd, int *x, int *y);
 /* APK physical display size, retained across surface loss; absent in the shell. */
 int void_android_display_size(int *w, int *h);
 int void_android_render_ready(void);
+/* game_hold.c: the game waits after a present while the activity shows a menu. Weak: the 64-bit host has none. */
+int void_game_held(void) __attribute__((weak));
+int void_game_hold_resumed(void) __attribute__((weak));
+void void_game_hold(int on);
+void void_game_hold_surface(int alive);
+void void_game_hold_wait(int follows_surface) __attribute__((weak));
+void d3d_gl_set_frame_limit(float fps);
+int void_dxvk_native_set_frame_rate(double rate) __attribute__((weak));   /* absent in older native libraries */
 uint64_t void_audio_pause_state(void); /* Low bit paused, upper bits lifecycle generation. */
 uint32_t void_send_message(uint32_t hwnd, uint32_t msg, uint32_t wparam, uint32_t lparam);
 void void_post_message(uint32_t hwnd, uint32_t msg, uint32_t wparam, uint32_t lparam);

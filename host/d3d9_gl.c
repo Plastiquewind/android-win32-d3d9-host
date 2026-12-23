@@ -247,6 +247,9 @@ static int gl_init(void)
     return 1;
 }
 
+/* Any thread: the limit from the next frame on. */
+void d3d_gl_set_frame_limit(float fps) { __atomic_store(&frame_limit, &fps, __ATOMIC_RELAXED); }
+
 static void run_gl_init(void *ok) { *(int *)ok = gl_init(); }
 
 /* The game's thread: the render thread (d3d9_thread.c) creates the context and
@@ -2276,7 +2279,9 @@ void d3d_gl_device_destroy(void)
  * run during the deadline wait without changing the simulation clock. */
 void d3d_gl_frame_pace(void)
 {
-    float fps = frame_limit;
+    if (void_game_hold_wait) void_game_hold_wait(1);
+    float fps;
+    __atomic_load(&frame_limit, &fps, __ATOMIC_RELAXED);
     if (atomic_exchange(&pace_restart, 0)) frame_deadline_ns = 0;
     if (!window_mode || !atomic_load(&surface_live) || fps <= 0.0f) {
         frame_deadline_ns = 0;
