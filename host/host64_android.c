@@ -332,7 +332,7 @@ JNIEXPORT jint JNICALL PORT_JNI(GameActivity, nativeStart)(JNIEnv *env, jclass t
     const char *mode = (*env)->GetStringUTFChars(env, renderer, NULL);
     if (!mode) return ENOMEM;
     int turnip = !strcmp(mode, "dxvk-turnip"), gles = !strcmp(mode, "gles");
-    int panvk = !strcmp(mode, "dxvk-panvk");    /* the player's own PanVK driver (PORT_TURNIP_DRIVER), on Mali GPUs */
+    int panvk = !strcmp(mode, "dxvk-panvk");    /* Mesa's PanVK on Mali GPUs, the port's or the player's (PORT_TURNIP_DRIVER) */
     int valid = !strcmp(mode, "dxvk") || turnip || panvk || gles;
     (*env)->ReleaseStringUTFChars(env, renderer, mode);
     if (!valid) return EINVAL;
