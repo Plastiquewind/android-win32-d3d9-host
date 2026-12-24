@@ -138,11 +138,15 @@ static void test_renderer_arguments(void)
     assert(PORT_JNI(GameActivity, nativeStart)(&env, NULL, data, (jstring)"gles", JNI_FALSE, 1056, 480, 0) == EAGAIN);
     assert(!strcmp(getenv("VOID_VULKAN_DRIVER"), "system") && !strcmp(getenv("VOID_DXVK_TURNIP"), "0") && create_calls == 4);
     assert(!getenv("TU_DEBUG_FILE"));
+    assert(PORT_JNI(GameActivity, nativeStart)(&env, NULL, data, (jstring)"dxvk-panvk", JNI_FALSE, 1056, 480, 0) == EAGAIN);
+    assert(!strcmp(getenv("VOID_RENDERER"), "dxvk") && !strcmp(getenv("VOID_VULKAN_DRIVER"), "panvk"));
+    assert(!strcmp(getenv("VOID_DXVK_PANVK"), "1") && !strcmp(getenv("VOID_DXVK_TURNIP"), "0") && create_calls == 5);
+    assert(!getenv("TU_DEBUG_FILE"));
     assert(!PORT_JNI(GameActivity, nativeConfigure)(NULL, NULL, 60, 50, 50, JNI_FALSE));
     expected_command_line = front_end_command_line;
     expected_execution_mode = "exact";
     assert(PORT_JNI(GameActivity, nativeStart)(&env, NULL, data, (jstring)"gles", JNI_FALSE, 1056, 480, 1) == EAGAIN);
-    assert(!benchmark_start && create_calls == 5);
+    assert(!benchmark_start && create_calls == 6);
     game_started = 1;
     assert(PORT_JNI(GameActivity, nativeConfigure)(NULL, NULL, 45, 0, 50, JNI_TRUE) == EBUSY);
     assert(selected_fps == 60 && !strcmp(getenv("VOID_DXVK_QUERY_WAIT_US"), "50"));

@@ -426,11 +426,13 @@ JNIEXPORT jint JNICALL PORT_JNI(GameActivity, nativeStart)(JNIEnv *env, jclass t
     const char *mode = (*env)->GetStringUTFChars(env, renderer, NULL);
     if (!mode) return ENOMEM;
     int turnip = !strcmp(mode, "dxvk-turnip");
-    int valid = !strcmp(mode, "gles") || !strcmp(mode, "dxvk") || turnip;
+    int panvk = !strcmp(mode, "dxvk-panvk");    /* the player's own PanVK driver (PORT_TURNIP_DRIVER), on Mali GPUs */
+    int valid = !strcmp(mode, "gles") || !strcmp(mode, "dxvk") || turnip || panvk;
     int mode_error = 0;
     if (valid && !game_started &&
-        (setenv("VOID_RENDERER", turnip ? "dxvk" : mode, 1) ||
-         setenv("VOID_VULKAN_DRIVER", turnip ? "turnip" : "system", 1) ||
+        (setenv("VOID_RENDERER", turnip || panvk ? "dxvk" : mode, 1) ||
+         setenv("VOID_VULKAN_DRIVER", turnip ? "turnip" : panvk ? "panvk" : "system", 1) ||
+         setenv("VOID_DXVK_PANVK", panvk ? "1" : "0", 1) ||
          setenv("VOID_DXVK_TURNIP", turnip ? "1" : "0", 1))) mode_error = errno;
     (*env)->ReleaseStringUTFChars(env, renderer, mode);
     if (!valid) return EINVAL;
