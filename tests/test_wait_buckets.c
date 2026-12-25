@@ -1,7 +1,9 @@
 /* Production waits (threads.c): a wait on several objects (or with an extra condition) sleeps on wait_cond and is
  * counted in wide_waiters while in progress; every signal wakes wait_cond then, so every waker it needs reaches it:
  * SetEvent, ReleaseSemaphore, ReleaseMutex, a wait for all, a timeout, a message wait's broadcast. Single-object
- * waits sleep on their object's bucket and never touch wait_cond.
+ * waits sleep on their object's bucket and never touch wait_cond. With VOID_TARGETED_WAKES=1 an unrelated signal does
+ * not wake wait_cond, and every waker a wait needs still reaches it; run the test with and without it. The last part
+ * passes a token between threads many times: a lost wake-up stops it, and the alarm ends the test.
  * Build: android-port-build's tools/build_host_test.py tests/test_wait_buckets.c --objects build/<task>/obj
  * --define RECOMP_THREADED --define RECOMP_PLAIN_STACK (the flags of the production objects it links with). */
 #define _GNU_SOURCE   /* as threads.c, which this includes after pthread.h */
@@ -82,9 +84,29 @@ static uint32_t make_event(const unsigned *taken, int n)
     return 0;
 }
 
+/* Two threads pass a token through auto-reset events, one by a single wait and one by a wait on two objects, while a
+ * third signals an event of its own all the time. */
+#define ROUNDS 200000
+static uint32_t ping, pong, noise, unused_event; static int noisy = 1;
+static void *pong_main(void *arg)
+{
+    (void)arg; uint32_t two[2] = {unused_event, ping};
+    for (int i = 0; i < ROUNDS; ++i) { assert(void_wait(2, two, 0, INFINITE_) == WAIT_OBJECT_0_ + 1); assert(void_event_op(pong, 1)); }
+    return NULL;
+}
+static void *noise_main(void *arg) { (void)arg; while (__atomic_load_n(&noisy, __ATOMIC_RELAXED)) void_event_op(noise, 1); return NULL; }
+static void token(void)
+{
+    pthread_t other, third;
+    assert(!pthread_create(&other, NULL, pong_main, NULL)); assert(!pthread_create(&third, NULL, noise_main, NULL));
+    for (int i = 0; i < ROUNDS; ++i) { assert(void_event_op(ping, 1)); assert(void_wait(1, &pong, 0, INFINITE_) == WAIT_OBJECT_0_); }
+    pthread_join(other, NULL); __atomic_store_n(&noisy, 0, __ATOMIC_RELAXED); pthread_join(third, NULL);
+    for (unsigned i = 0; i < WAKE_SLOTS; ++i) assert(!slot_waiters[i] && !slot_wide_waiters[i]);
+}
+
 int main(void)
 {
-    alarm(30); assert(void_guest_reserve()); void_threads_init(); void_dispatch_init(); void_machine_enter();
+    alarm(60); assert(void_guest_reserve()); void_threads_init(); void_dispatch_init(); void_machine_enter();
     pthread_once(&wait_bucket_once, wait_bucket_init);
     counted_cond = &wait_cond;
     unsigned b[8];
@@ -100,11 +122,12 @@ int main(void)
     until_wide(1);
     unsigned before = broadcasts();
     assert(void_event_op(other, 1));
-    assert(broadcasts() == before + 1);
+    unsigned unrelated = targeted_wakes ? 0 : 1;
+    assert(broadcasts() == before + unrelated);
     usleep(2000); assert(w.result == 0xDEAD);
     assert(void_event_op(c, 1));
     finish(&w);
-    assert(w.result == WAIT_OBJECT_0_ + 1 && broadcasts() == before + 2);
+    assert(w.result == WAIT_OBJECT_0_ + 1 && broadcasts() == before + unrelated + 1);
     assert(!wide());
     assert(void_event_op(other, 0));
 
@@ -161,6 +184,8 @@ int main(void)
     finish(&one);
     assert(one.result == WAIT_OBJECT_0_ && broadcasts() == before && !narrow(b[1]));
 
-    printf("wait buckets: ok\n");
+    ping = make_event(b, 0); pong = make_event(b, 0); noise = make_event(b, 0); unused_event = make_event(b, 0);
+    token();
+    printf("wait buckets: ok, targeted wakes %s\n", targeted_wakes ? "on" : "off");
     return 0;
 }

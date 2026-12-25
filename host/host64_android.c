@@ -332,7 +332,8 @@ JNIEXPORT jint JNICALL PORT_JNI(GameActivity, nativeStart)(JNIEnv *env, jclass t
     const char *mode = (*env)->GetStringUTFChars(env, renderer, NULL);
     if (!mode) return ENOMEM;
     int turnip = !strcmp(mode, "dxvk-turnip"), gles = !strcmp(mode, "gles");
-    int valid = !strcmp(mode, "dxvk") || turnip || gles;
+    int panvk = !strcmp(mode, "dxvk-panvk");    /* Mesa's PanVK on Mali GPUs, the port's or the player's (PORT_TURNIP_DRIVER) */
+    int valid = !strcmp(mode, "dxvk") || turnip || panvk || gles;
     (*env)->ReleaseStringUTFChars(env, renderer, mode);
     if (!valid) return EINVAL;
     setenv("VOID_RENDERER", gles ? "gles" : "dxvk", 1);    /* Direct3DCreate9 (host64_d3d9.c) picks the renderer by it */
@@ -341,6 +342,7 @@ JNIEXPORT jint JNICALL PORT_JNI(GameActivity, nativeStart)(JNIEnv *env, jclass t
     snprintf(text, sizeof text, "%d", render_height); setenv("VOID_RENDER_HEIGHT", text, 1);
     snprintf(text, sizeof text, "%d", selected_fps);  setenv("VOID_FPS_LIMIT", text, 1);
     setenv("VOID_DXVK_TURNIP", turnip ? "1" : "0", 1);
+    setenv("VOID_DXVK_PANVK", panvk ? "1" : "0", 1);
     const char *user = (*env)->GetStringUTFChars(env, data, NULL);
     if (!user) return -1;
     int size = snprintf(data_dir, sizeof data_dir, "%s", user);

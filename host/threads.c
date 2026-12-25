@@ -547,7 +547,29 @@ static pthread_once_t wait_bucket_once = PTHREAD_ONCE_INIT;
  * single-object waits sleeping on the bucket's condition. */
 static int bucket_waiters[WAIT_BUCKETS];
 static int wide_waiters;   /* waits in progress on wait_cond, under wait_lock */
-static void wait_bucket_init(void) { for (unsigned i = 0; i < WAIT_BUCKETS; ++i) pthread_cond_init(&wait_bucket[i], NULL); }
+/* Targeted wakes, off unless a port asks for them: a signal then wakes only the waits that sleep on an object of the
+ * signalled object's slot, so that threads waiting for something else are left alone. Both tables count sleeping waits
+ * under wait_lock, before pthread_cond_wait releases it, so a waker sees every sleeper it must wake. They are indexed
+ * by the object's address and never touch the object, which may be closed while a wait on it sleeps. The narrower
+ * wakes once went with lost occlusion results on Turnip (above), hence PORT_TARGETED_WAKES_PANVK in port_game.h, for
+ * the PanVK driver only; VOID_TARGETED_WAKES=1 or 0 decides for any driver. */
+#ifndef PORT_TARGETED_WAKES_PANVK
+#define PORT_TARGETED_WAKES_PANVK 0
+#endif
+#define WAKE_SLOTS 1024u
+static int targeted_wakes;
+static int slot_waiters[WAKE_SLOTS], slot_wide_waiters[WAKE_SLOTS];
+static unsigned object_slot(const void_object *o)
+{
+    return (unsigned)((((uint64_t)(uintptr_t)o >> 4) * 0x9E3779B97F4A7C15ull) >> 54);
+}
+static void wait_bucket_init(void)
+{
+    for (unsigned i = 0; i < WAIT_BUCKETS; ++i) pthread_cond_init(&wait_bucket[i], NULL);
+    const char *chosen = getenv("VOID_TARGETED_WAKES"), *panvk = getenv("VOID_DXVK_PANVK");
+    targeted_wakes = chosen && *chosen ? !strcmp(chosen, "1") : PORT_TARGETED_WAKES_PANVK && panvk && !strcmp(panvk, "1");
+    if (targeted_wakes) void_log("[void] signals wake only the waits on their object");
+}
 static unsigned object_bucket(void_object *o)
 {
     uintptr_t key = (uintptr_t)o >> 4;
@@ -559,6 +581,12 @@ static void object_wake(void_object *o)
 {
     pthread_once(&wait_bucket_once, wait_bucket_init);
     unsigned bucket = object_bucket(o);
+    if (targeted_wakes) {
+        unsigned slot = object_slot(o);
+        if (slot_waiters[slot]) pthread_cond_broadcast(&wait_bucket[bucket]);
+        if (slot_wide_waiters[slot]) pthread_cond_broadcast(&wait_cond);
+        return;
+    }
     if (bucket_waiters[bucket]) pthread_cond_broadcast(&wait_bucket[bucket]);
     if (wide_waiters) pthread_cond_broadcast(&wait_cond);
 }
@@ -759,10 +787,12 @@ static uint32_t wait_core(int count, void_object **objects, int wait_all, uint32
         if (extra && extra(extra_arg)) { result = WAIT_OBJECT_0_ + (uint32_t)count; break; }
         if (!timeout) break;
         /* Counted while asleep only: a waker holds wait_lock, so it sees every sleeper it must wake. */
-        if (sleepers) ++*sleepers;
+        if (sleepers) { ++*sleepers; ++slot_waiters[object_slot(objects[0])]; }
+        else for (int i = 0; i < count; ++i) ++slot_wide_waiters[object_slot(objects[i])];
         int rc = timeout == INFINITE_ ? pthread_cond_wait(cond, &wait_lock)
                                       : pthread_cond_timedwait(cond, &wait_lock, &deadline);
-        if (sleepers) --*sleepers;
+        if (sleepers) { --*sleepers; --slot_waiters[object_slot(objects[0])]; }
+        else for (int i = 0; i < count; ++i) --slot_wide_waiters[object_slot(objects[i])];
         if (rc == ETIMEDOUT) {
             result = WAIT_TIMEOUT_;
             /* One last check: a signal may have raced the timeout. */
