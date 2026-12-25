@@ -40,6 +40,8 @@ game layer's folder on the include path. The game provides:
 - **`port_game.h`** (start from `template/port_game.h`): the guest installation path, executable and arguments,
   default storage folder, log tag and file names, the Java package of its activity (`PORT_JNI`), the Steam app id,
   the guest thread stack size and the Turnip default. `host.h` includes it, so every host file sees it.
+  Optional: `PORT_TARGETED_WAKES_PANVK 1` lets a signal wake only the waits on its object when the driver is PanVK
+  (`VOID_TARGETED_WAKES=1` or `0` in `env.txt` decides for any driver).
 - **The definitions it declares** (start from `template/game.c`): extra system DLLs, DLL aliases, registry values,
   text lines to replace, and the hooks `port_game_frame`, `port_game_state` and `port_game_hidden_file`.
 - **Generated tables**: `modules.inc` (the lifted images: name, file, base), `pe_tables.inc` (the images linked into
