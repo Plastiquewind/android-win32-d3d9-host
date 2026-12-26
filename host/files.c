@@ -1496,15 +1496,16 @@ static uint32_t move_file_ex(const char *from, const char *to, uint32_t flags)
         else error = source_parent ? ERROR_FILE_NOT_FOUND_ : ERROR_PATH_NOT_FOUND_;
         goto done;
     }
+    if (S_ISDIR(source.st_mode) && strcmp(a, b) && under(b, a)) { error = ERROR_INVALID_PARAMETER_; goto done; } /* into itself */
+    int stored = game_zip ? zip_lookup(to, NULL) : 0;
     if (!dest_parent && game_zip) dest_parent = zip_materialize_parent(to, b);
     if (!stat(b, &dest)) {
         if (source.st_dev == dest.st_dev && source.st_ino == dest.st_ino) goto done; /* onto itself: succeeds */
         if (!(flags & REPLACE_EXISTING)) { error = ERROR_ALREADY_EXISTS_; goto done; }
         if (S_ISDIR(dest.st_mode) || !(dest.st_mode & 0222)) { error = ERROR_ACCESS_DENIED_; goto done; }
         if (S_ISDIR(source.st_mode) && unlink(b)) { error = void_errno_to_win32(errno); goto done; } /* rename() refuses this pair */
-    } else if (!(flags & REPLACE_EXISTING) && game_zip && zip_lookup(to, NULL)) {
-        error = ERROR_ALREADY_EXISTS_; goto done;
-    }
+    } else if (stored && !(flags & REPLACE_EXISTING)) { error = ERROR_ALREADY_EXISTS_; goto done;
+    } else if (stored == 2) { error = ERROR_ACCESS_DENIED_; goto done; } /* a folder only the archive has */
     if (rename(a, b)) error = errno == ENOENT && !dest_parent ? ERROR_PATH_NOT_FOUND_ : void_errno_to_win32(errno);
     listing_forget_parent(a, 1);
     listing_forget_parent(b, 1);

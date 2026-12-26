@@ -57,6 +57,8 @@ def main():
         "folder_over_file": run("d", "a", REPLACE, files=("a",), folders=("d",)),
         "folder_over_empty_folder": run("d", "e", REPLACE, folders=("d", "e")),
         "folder_new_name": run("d", "e", REPLACE, folders=("d",)),
+        "folder_into_itself": run("d", "d/new", REPLACE, folders=("d",)),
+        "folder_onto_its_own_file": run("d", "d/x", REPLACE, files=("d/x",), folders=("d",)),
     }, indent=1))
 
 

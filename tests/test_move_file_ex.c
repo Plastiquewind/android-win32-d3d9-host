@@ -62,12 +62,33 @@ static void move(int wide, const char *from, const char *to, uint32_t flags, uin
     assert(got == ok && (ok || last == error));
 }
 
+static void word(FILE *f, uint64_t value, unsigned width)
+{
+    for (unsigned i = 0; i < width; ++i) assert(fputc((int)(value >> (8 * i)) & 255, f) != EOF);
+}
+
+/* An archive with one stored file, Stored/file, mounted below the game's folder. */
+static void mount_archive(const char *root)
+{
+    static const char content[] = "archive", name[] = "Stored/file";
+    char path[1024], number[32]; snprintf(path, sizeof path, "%s/archive.bin", root);
+    FILE *f = fopen(path, "wb"); assert(f); fputs(content, f); assert(!fclose(f));
+    int fd = open(path, O_RDONLY); assert(fd >= 0); snprintf(number, sizeof number, "%d", fd);
+    snprintf(path, sizeof path, "%s/index.zmi", root); f = fopen(path, "wb"); assert(f);
+    fputs("ZMI1", f); word(f, 1, 4); word(f, sizeof content - 1, 8);
+    for (unsigned i = 0; i < 32; ++i) word(f, 0, 1);
+    word(f, 0, 8); word(f, sizeof content - 1, 8); word(f, 0, 4); word(f, 0, 4); word(f, 0, 8); word(f, sizeof name - 1, 2);
+    fputs(name, f); assert(!fclose(f));
+    assert(!setenv("PORT_MOUNT_GAME", path, 1) && !setenv("PORT_MOUNT_FD_GAME", number, 1));
+}
+
 int main(void)
 {
     char root[] = "/data/local/tmp/port-move-file-XXXXXX", data[1024]; assert(mkdtemp(root));
     snprintf(game, sizeof game, "%s/game", root); snprintf(data, sizeof data, "%s/userdata", root);
     assert(!mkdir(game, 0775) && !mkdir(data, 0775));
     assert(!setenv("PORT_PART_GAME", game, 1));
+    mount_archive(root);
     assert(void_guest_reserve()); void_threads_init(); void_dispatch_init(); void_machine_enter();
     assert(void_files_init(game, data)); void_files_std_init();
     for (int wide = 0; wide < 2; ++wide) {
@@ -95,6 +116,16 @@ int main(void)
         move(wide, "d", "e", 1, 0, 5); expect("d", "<folder>"); expect("e", "<folder>");
         clear(); put("d", "<folder>");
         move(wide, "d", "e", 1, 1, 0); expect("d", NULL); expect("e", "<folder>");
+        clear(); put("d", "<folder>"); put("d/x", "x");
+        move(wide, "d", "d\\x", 1, 0, 87); move(wide, "d", "d\\x", 0, 0, 87); move(wide, "d", "d\\new", 1, 0, 87);
+        expect("d", "<folder>"); expect("d/x", "x"); host_path(path, sizeof path, "d/x"); assert(!unlink(path));
+        /* Names only the read-only archive has: they exist, a folder is not replaced, a file is shadowed. */
+        AB(); move(wide, "a", "Stored", 0, 0, 183); move(wide, "a", "Stored", 1, 0, 5);
+        move(wide, "a", "Stored\\file", 0, 0, 183); move(wide, "Stored\\file", "b", 1, 0, 5); UNCHANGED();
+        expect("Stored/file", NULL);
+        move(wide, "a", "Stored\\file", 1, 1, 0); expect("a", NULL); expect("Stored/file", "a");
+        host_path(path, sizeof path, "Stored/file"); assert(!unlink(path));
+        host_path(path, sizeof path, "Stored"); assert(!rmdir(path));
         /* The guest sees the replaced file through its own calls, not a stale listing. */
         AB(); uint32_t name = guest("a", 1);
         assert(api("GetFileAttributesW", 1, &name) != 0xFFFFFFFFu);
