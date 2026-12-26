@@ -31,6 +31,7 @@ static void hc_signal(hcond *c) { WakeConditionVariable(c); }
 static void hc_init(hcond *c) { InitializeConditionVariable(c); }
 static uint64_t now_ms(void) { return GetTickCount64(); }
 static void h_yield(void) { SwitchToThread(); }
+static void h_sleep_us(uint32_t us) { Sleep((us + 999) / 1000); }
 typedef struct { void (*fn)(void *); void *arg; } hstart;
 static DWORD WINAPI host_main(LPVOID p) { hstart s = *(hstart *)p; free(p); s.fn(s.arg); return 0; }
 static int h_spawn(void (*fn)(void *), void *arg, uint64_t stack) {
@@ -74,6 +75,7 @@ static void hc_init(hcond *c) {
     pthread_cond_init(c, &a);
 }
 static void h_yield(void) { sched_yield(); }
+static void h_sleep_us(uint32_t us) { struct timespec t = { us / 1000000, (long)(us % 1000000) * 1000 }; nanosleep(&t, NULL); }
 typedef struct { void (*fn)(void *); void *arg; } hstart;
 static void *host_main(void *p) { hstart s = *(hstart *)p; free(p); s.fn(s.arg); return NULL; }
 static int h_spawn(void (*fn)(void *), void *arg, uint64_t stack) {
@@ -230,6 +232,12 @@ void void_sched64_notify(void) {
 void void_sched64_yield(void) {
     int depth = void_host64_unlock_all();
     h_yield();
+    void_host64_relock(depth);
+}
+/* A short sleep without the host lock, for a thread that polls. */
+void void_sched64_pause_us(uint32_t us) {
+    int depth = void_host64_unlock_all();
+    h_sleep_us(us);
     void_host64_relock(depth);
 }
 /* From a host thread that never holds the host lock (an audio callback): the waiters' keys cannot be read safely

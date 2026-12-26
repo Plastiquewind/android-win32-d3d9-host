@@ -832,9 +832,57 @@ static void event_lag_poll(d3d_obj *q, const uint64_t *a, uint64_t *r) {
     *r = 0;
 }
 
+/* Waits for the GPU without the host lock. Every shim runs under that lock, so a Present that waits for the GPU, or a
+ * loop that polls an unfinished query, holds up every other guest thread's shims meanwhile. That shows with a slow GPU.
+ *
+ * Present: the lock is dropped around the native call. DXVK and the bridge's tables have relied on it, and still have
+ * nobody else inside: Direct3D calls of other threads wait until that Present is done, without the host lock too.
+ * On with the PanVK driver only; HOST64_PRESENT_UNLOCKED=1 or 0 decides for any driver.
+ *
+ * Queries: from the 9th unfinished answer in a row to a poll with D3DGETDATA_FLUSH on, the thread sleeps
+ * VOID_DXVK_QUERY_WAIT_US microseconds before the answer goes back, as in the 32-bit host. DXVK's PanVK tuning sets
+ * that variable; without it, or with 0, nothing sleeps. */
+static int g_present_unlocked = -1, g_presenting;                 /* g_presenting: under the host lock */
+static int present_unlocked(void) {
+    if (g_present_unlocked < 0) {
+        const char *v = getenv("HOST64_PRESENT_UNLOCKED"), *panvk = getenv("VOID_DXVK_PANVK");
+        g_present_unlocked = !strcmp(v && *v ? v : panvk ? panvk : "0", "1");
+    }
+    return g_present_unlocked;
+}
+static int not_presenting(void *unused) { (void)unused; return !g_presenting; }
+static void wait_for_present(void) {
+    const uint64_t key = (uint64_t)(uintptr_t)&g_presenting;
+    if (g_presenting) void_sched64_wait_keys(not_presenting, NULL, UINT64_MAX, &key, 1);
+}
+static uint64_t present_native(unsigned kind, void *native, unsigned slot, const uint64_t *a) {
+    if (!present_unlocked()) return void_dxvk64_native_call(kind, native, slot, a);
+    g_presenting = 1;
+    int depth = void_host64_unlock_all();
+    uint64_t r = void_dxvk64_native_call(kind, native, slot, a);
+    void_host64_relock(depth);
+    g_presenting = 0;
+    void_sched64_notify_key((uint64_t)(uintptr_t)&g_presenting);
+    return r;
+}
+static void query_wait(uint32_t result, uint32_t flags) {
+    static RECOMP_TLS unsigned pending;
+    static int us = -1;
+    if (result != 1u || !(flags & 1u)) { pending = 0; return; }    /* S_FALSE, D3DGETDATA_FLUSH */
+    if (pending < 8) { pending++; return; }
+    if (us < 0) {                                                  /* set by now: the device exists */
+        const char *v = getenv("VOID_DXVK_QUERY_WAIT_US");
+        us = v ? atoi(v) : 0;
+        if (us < 0 || us > 1000) us = 0;
+        fprintf(stderr, "[d3d9] unfinished queries: %d us between polls\n", us);
+    }
+    if (us) void_sched64_pause_us((uint32_t)us);
+}
+
 static void com_thunk(CPU *c) {
     unsigned kind, slot;
     if (!slot_get(void_dispatch64_import_target(c), &kind, &slot)) void_host64_fatal("Direct3D 9: unknown method sentinel");
+    wait_for_present();                                            /* first: it may drop the host lock */
     d3d_obj *o = find_obj(c->rcx);
     if (!o) {
         fprintf(stderr, "[d3d9] %s slot %u called on 0x%llx, which is not an object\n", dxvk64_interfaces[kind].name, slot, (unsigned long long)c->rcx);
@@ -923,6 +971,7 @@ static void com_thunk(CPU *c) {
     if (g_knobs && kind == KIND_DEVICE) knobs_force(o->native, slot, a);
     if (g_knobs && slot == 12 && buf_kind(kind)) buf_unlocking(o);
     if (g_knobs && knobs_drop(kind, slot)) r = 0;
+    else if ((kind == KIND_DEVICE && slot == 17) || (slot == 3 && (int)kind == g_kind_swapchain)) r = present_native(kind, o->native, slot, a);
     else r = void_dxvk64_native_call(kind, o->native, slot, a);
     /* A menu over the game holds it here, after a frame that reached the screen. A failed Present returns at once: the
      * surface is gone, and the game has to see the lost device and reset it. */
@@ -935,6 +984,7 @@ static void com_thunk(CPU *c) {
         if (slot == 6 && r == 0) event_lag_issued(o, a);
         else if (slot == 7) event_lag_poll(o, a, &r);
     }
+    if (slot == 7 && (int)kind == query_kind_of()) query_wait((uint32_t)r, (uint32_t)a[2]);
     if (g_knobs && slot == 11 && r == 0 && buf_kind(kind)) buf_locked(o, a);
     if (slot == 11 && !r && (int)kind == g_kind_vb) {
         const uint64_t *pp = (const uint64_t *)void_guest64_mapped(a[2], 8); g_last_vb_lock = pp ? *pp : 0; g_last_vb_size = (unsigned)a[1];   /* Lock(offset, size, ppbData, flags) */

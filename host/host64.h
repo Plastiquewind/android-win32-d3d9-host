@@ -250,6 +250,7 @@ void void_sched64_notify_key(uint64_t key);
 void void_sched64_notify_async(void);              /* the same from a host thread that does not hold the host lock */
 void void_sched64_yield(void);                     /* drops the host lock across the yield */
 void void_sched64_sleep(uint32_t ms);
+void void_sched64_pause_us(uint32_t us);          /* a short sleep without the host lock */
 extern int void_sched64_multi;                   /* more than one guest thread is alive */
 /* Called for every new thread (attach 1) and every ending one (attach 0): the harness runs DllMain from here. */
 extern void (*void_sched64_thread_hook)(void_thread64_t *t, int attach);
