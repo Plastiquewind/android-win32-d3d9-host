@@ -1477,6 +1477,62 @@ WINAPI_EXPORT(K32, MoveFileW, 2)
     return r;
 }
 
+/* MoveFileEx. A replacing move is one rename(), so a reader sees the old or the
+ * new file and never a missing one, as programs that save to a temporary name
+ * and move it into place expect. MOVEFILE_WRITE_THROUGH needs nothing more. */
+static uint32_t move_file_ex(const char *from, const char *to, uint32_t flags)
+{
+    enum { REPLACE_EXISTING = 1, DELAY_UNTIL_REBOOT = 4 };
+    int source_parent = 0, dest_parent = 0;
+    char *a = from ? to_host(from, &source_parent, NULL) : NULL;
+    char *b = to ? to_host(to, &dest_parent, NULL) : NULL;
+    struct stat source, dest;
+    uint32_t error = 0;
+    if (flags & DELAY_UNTIL_REBOOT) { error = ERROR_ACCESS_DENIED_; goto done; } /* an administrator's call */
+    if (!a || !b) { error = ERROR_PATH_NOT_FOUND_; goto done; }
+    if (stat(a, &source)) {
+        if (errno != ENOENT) error = void_errno_to_win32(errno);
+        else if (game_zip && zip_lookup(from, NULL)) error = ERROR_ACCESS_DENIED_; /* the archive is read-only */
+        else error = source_parent ? ERROR_FILE_NOT_FOUND_ : ERROR_PATH_NOT_FOUND_;
+        goto done;
+    }
+    if (S_ISDIR(source.st_mode) && strcmp(a, b) && under(b, a)) { error = ERROR_INVALID_PARAMETER_; goto done; } /* into itself */
+    int stored = game_zip ? zip_lookup(to, NULL) : 0;
+    if (!dest_parent && game_zip) dest_parent = zip_materialize_parent(to, b);
+    if (!stat(b, &dest)) {
+        if (source.st_dev == dest.st_dev && source.st_ino == dest.st_ino) goto done; /* onto itself: succeeds */
+        if (!(flags & REPLACE_EXISTING)) { error = ERROR_ALREADY_EXISTS_; goto done; }
+        if (S_ISDIR(dest.st_mode) || !(dest.st_mode & 0222)) { error = ERROR_ACCESS_DENIED_; goto done; }
+        if (S_ISDIR(source.st_mode) && unlink(b)) { error = void_errno_to_win32(errno); goto done; } /* rename() refuses this pair */
+    } else if (stored && !(flags & REPLACE_EXISTING)) { error = ERROR_ALREADY_EXISTS_; goto done;
+    } else if (stored == 2) { error = ERROR_ACCESS_DENIED_; goto done; } /* a folder only the archive has */
+    if (rename(a, b)) error = errno == ENOENT && !dest_parent ? ERROR_PATH_NOT_FOUND_ : void_errno_to_win32(errno);
+    listing_forget_parent(a, 1);
+    listing_forget_parent(b, 1);
+done:
+    VLOG("[void] MoveFileEx(%s -> %s, flags=%X): %s (%u)", from ? from : "(null)", to ? to : "(null)", flags,
+         error ? "failed" : "moved", error);
+    free(a); free(b);
+    if (error) void_set_last_error(error);
+    return !error;
+}
+
+WINAPI_EXPORT(K32, MoveFileExA, 3)
+{
+    char *a = void_astr_utf8(ARG(0)), *b = void_astr_utf8(ARG(1));
+    uint32_t r = move_file_ex(a, b, ARG(2));
+    free(a); free(b);
+    return r;
+}
+
+WINAPI_EXPORT(K32, MoveFileExW, 3)
+{
+    char *a = void_wstr_utf8(ARG(0)), *b = void_wstr_utf8(ARG(1));
+    uint32_t r = move_file_ex(a, b, ARG(2));
+    free(a); free(b);
+    return r;
+}
+
 static uint32_t create_directory(const char *path)
 {
     char *host = path ? to_host(path, NULL, NULL) : NULL;
