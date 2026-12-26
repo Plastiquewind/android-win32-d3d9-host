@@ -1595,6 +1595,28 @@ static int current_process_handle(uint32_t handle)
     return handle == 0xFFFFFFFFu || void_handle_get(handle, VOID_OBJ_PROCESS) != NULL;
 }
 
+/* The class is only remembered: Android schedules the game's threads. As Windows does, the first class of a
+ * combination counts, and REALTIME without the privilege for it becomes HIGH. The background modes
+ * (PROCESS_MODE_BACKGROUND_BEGIN and _END) are not handled: they fail here, Windows accepts them. */
+static uint32_t priority_class = 0x20; /* NORMAL_PRIORITY_CLASS */
+
+WINAPI_EXPORT(K32, GetPriorityClass, 1)
+{
+    if (!current_process_handle(ARG(0))) { void_set_last_error(ERROR_INVALID_HANDLE_); return 0; }
+    return __atomic_load_n(&priority_class, __ATOMIC_RELAXED);
+}
+
+WINAPI_EXPORT(K32, SetPriorityClass, 2)
+{
+    static const uint32_t classes[] = { 0x40, 0x4000, 0x20, 0x8000, 0x80, 0x100 }; /* idle ... realtime */
+    uint32_t wanted = 0;
+    for (unsigned i = 0; i < 6 && !wanted; ++i) if (ARG(1) & classes[i]) wanted = classes[i];
+    if (!wanted) { void_set_last_error(ERROR_INVALID_PARAMETER_); return 0; }
+    if (!current_process_handle(ARG(0))) { void_set_last_error(ERROR_INVALID_HANDLE_); return 0; }
+    __atomic_store_n(&priority_class, wanted == 0x100 ? 0x80 : wanted, __ATOMIC_RELAXED);
+    return 1;
+}
+
 WINAPI_EXPORT(K32, GetProcessAffinityMask, 3)
 {
     if (!current_process_handle(ARG(0))) { void_set_last_error(ERROR_INVALID_HANDLE_); return 0; }
